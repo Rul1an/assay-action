@@ -482,7 +482,8 @@ runs:
           RESULT=failed
           FAILURE="assay sandbox exited $SANDBOX_EXIT."
           if [ "$SANDBOX_EXIT" -eq 4 ]; then
-            FAILURE="$FAILURE With --dry-run, 4 is the CLI's exit code for an unauthorized action it allowed and logged, unless the command itself exited 4."
+            # The step cannot tell the two apart, so it says both.
+            FAILURE="$FAILURE Exit 4 is what assay sandbox --dry-run returns when it allowed and logged an unauthorized action; a command that itself exits 4 looks the same."
           fi
           FAILURE="$FAILURE The sandbox evidence bundle was written and goes through this run's review."
         else
@@ -955,8 +956,10 @@ runs:
         body-includes: '<!-- assay-report -->'
 
     - name: Post or update PR comment
-      # With the step above: also after a review step that failed on its gate.
-      if: github.event_name == 'pull_request' && inputs.comment_diff == 'true' && steps.discover.outputs.found == 'true' && (success() || steps.process.outputs.gate_failed == 'true') && (steps.process.outputs.findings_error != '0' || steps.process.outputs.findings_warn != '0')
+      # With the step above: also after a review step that failed on its gate. Written when there
+      # is a finding to report, or a failed sandbox command: its bundle can be free of findings,
+      # and the pull request is red all the same.
+      if: github.event_name == 'pull_request' && inputs.comment_diff == 'true' && steps.discover.outputs.found == 'true' && (success() || steps.process.outputs.gate_failed == 'true') && (steps.process.outputs.findings_error != '0' || steps.process.outputs.findings_warn != '0' || steps.sandbox-governance.outputs.sandbox_result == 'failed')
       uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       continue-on-error: true
       with:
@@ -1072,14 +1075,15 @@ runs:
 
     - name: Prepare baseline for cache
       id: prepare-baseline
-      # A run whose sandbox command failed is not a baseline, also when its review was clean.
+      # A run whose sandbox command failed is not a baseline, also when its review was clean. The
+      # same rule as the Sandbox verdict step: with a sandbox command, only "passed" passes.
       if: |
         inputs.write_baseline == 'true' &&
         github.event_name == 'push' &&
         github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
         steps.discover.outputs.found == 'true' &&
         steps.process.outputs.verified == 'true' &&
-        steps.sandbox-governance.outputs.sandbox_result != 'failed'
+        (inputs.sandbox-command == '' || steps.sandbox-governance.outputs.sandbox_result == 'passed')
       shell: bash
       env:
         REPORTS_DIR: ${{ steps.process.outputs.reports_dir }}
