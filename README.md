@@ -255,7 +255,7 @@ for usage, guardrails, and the feedback path.
 | `baseline_key` | empty | Baseline cache lookup key. Empty skips the baseline restore |
 | `baseline_dir` | empty | Path to baseline bundles for diff. Declared, but no step reads it in this version |
 | `write_baseline` | `false` | Save baseline on `main` after a successful run |
-| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist |
+| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist and the review step passed. A run that fails on `fail_on` posts no comment |
 | `version` | `latest` | Assay CLI version to install |
 | `pack` | empty | Compliance pack(s) to apply, comma-separated: `eu-ai-act-baseline`, `soc2-baseline`, or a path such as `./custom.yaml` |
 | `attest` | `false` | Generate a SLSA-aligned artifact attestation for the evidence bundles. Needs `attestations: write` and `id-token: write`; runs only on a push to the default branch |
