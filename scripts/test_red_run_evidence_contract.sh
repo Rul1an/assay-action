@@ -656,18 +656,23 @@ failures_on() { # <name> <journey>...
   FAILURES=$count
 }
 
-mutation() { # <name> <ruby change> <journey that must go red>...
-  local name=$1 change=$2
-  shift 2
+# A mutation names the check it must fail. A journey that goes red for another reason, or that could not be run
+# on the mutant at all, proves nothing about the change.
+mutation() { # <name> <ruby change> <journey> <text of the check that must fail>
+  local name=$1 change=$2 journey=$3 expected=$4
   if ! make_mutant "$WORK/mutants/$name.yml" "$change" 2> "$WORK/mutants/$name.err"; then
     fail "mutation $name: could not be made: $(tr '\n' ' ' < "$WORK/mutants/$name.err")"
     return 0
   fi
-  failures_on "$name" "$@"
-  if [[ "$FAILURES" -gt 0 ]]; then
-    pass "mutation bites: $name ($FAILURES check(s) fail in $*)"
+  failures_on "$name" "$journey"
+  if grep -Fq "the journey could not be run" "$WORK/mutants/$name.log"; then
+    fail "mutation $name: the journey could not be run on the mutant, which says nothing about the change"
+  elif grep '^FAIL: ' "$WORK/mutants/$name.log" | grep -Fq -- "$expected"; then
+    pass "mutation bites: $name fails \"$expected\" ($FAILURES check(s) of $journey fail)"
+  elif [[ "$FAILURES" -gt 0 ]]; then
+    fail "mutation $name: $journey goes red, but not on \"$expected\""
   else
-    fail "mutation does not bite: $name (every check of $* still passes)"
+    fail "mutation does not bite: $name (every check of $journey still passes)"
   fi
 }
 
@@ -678,7 +683,7 @@ if make_mutant "$WORK/mutants/unchanged.yml" nil 2> "$WORK/mutants/unchanged.err
     pass "mutation control: the document written back unchanged passes every journey"
   else
     fail "mutation control: the document written back unchanged fails $FAILURES check(s)"
-    sed 's/^/    /' "$WORK/mutants/unchanged.log" | grep 'FAIL' >&2 || true
+    grep '^FAIL: ' "$WORK/mutants/unchanged.log" | sed 's/^/    /' >&2 || true
   fi
 else
   fail "mutation control: the document could not be written back"
@@ -690,70 +695,78 @@ fi
   # The step dies with the command again: nothing after it runs.
   mutation sandbox-step-fails-with-the-command \
     's = step.("sandbox-governance"); s["run"] = swap.(s["run"], "set +e\n", "")' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the step 'discover' runs"
   # The tempting fix: let the step fail and continue. The step stops before it says where the bundle is.
   mutation sandbox-step-continue-on-error-instead \
     's = step.("sandbox-governance"); s["run"] = swap.(s["run"], "set +e\n", ""); s["continue-on-error"] = true' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the evidence index holds the sandbox bundle"
   # `|| true`: a failed command is recorded as a passed one.
   mutation sandbox-command-or-true \
     's = step.("sandbox-governance"); s["run"] = swap.(s["run"], %q{-- bash -lc "$SANDBOX_COMMAND"}, %q{-- bash -lc "$SANDBOX_COMMAND" || true})' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the action ends in failure"
   # The step lints the bundle itself again, at the CLI default instead of fail_on.
   mutation sandbox-step-lints-at-the-default \
     's = step.("sandbox-governance"); s["run"] += %Q{\nassay evidence lint "$BUNDLE"\n}' \
-    journey_one_gate_decides
+    journey_one_gate_decides "the action ends in success"
   # A missing bundle is no longer a failure.
   mutation missing-bundle-is-not-a-failure \
     's = step.("sandbox-governance"); s["run"] = swap.(s["run"], %q{if [ ! -f "$BUNDLE" ]; then}, "if false; then")' \
-    journey_sandbox_writes_no_bundle
+    journey_sandbox_writes_no_bundle "sandbox-no-bundle-exit0: the action ends in failure"
   # A bundle from an earlier use of the action is reviewed as this run's.
   mutation earlier-bundle-is-kept \
     's = step.("sandbox-governance"); s["run"] = swap.(s["run"], %Q{rm -f "$BUNDLE"\n}, "")' \
-    journey_sandbox_writes_no_bundle
+    journey_sandbox_writes_no_bundle "the evidence index is empty"
 
   # --- the step that fails the job ---
-  mutation verdict-step-removed 'steps.delete(step.("sandbox-verdict"))' journey_sandbox_command_fails
-  mutation verdict-step-if-false 'step.("sandbox-verdict")["if"] = false' journey_sandbox_command_fails
-  mutation verdict-step-continue-on-error 'step.("sandbox-verdict")["continue-on-error"] = true' journey_sandbox_command_fails
+  mutation verdict-step-removed 'steps.delete(step.("sandbox-verdict"))' \
+    journey_sandbox_command_fails "the action ends in failure"
+  mutation verdict-step-if-false 'step.("sandbox-verdict")["if"] = false' \
+    journey_sandbox_command_fails "the action ends in failure"
+  mutation verdict-step-continue-on-error 'step.("sandbox-verdict")["continue-on-error"] = true' \
+    journey_sandbox_command_fails "the action ends in failure"
   mutation verdict-step-exits-0 \
     's = step.("sandbox-verdict"); s["run"] = swap.(s["run"], "exit 1", "exit 0")' \
-    journey_sandbox_command_fails
-  mutation verdict-step-is-told-passed 'step.("sandbox-verdict")["env"]["SANDBOX_RESULT"] = "passed"' journey_sandbox_command_fails
+    journey_sandbox_command_fails "the action ends in failure"
+  mutation verdict-step-is-told-passed 'step.("sandbox-verdict")["env"]["SANDBOX_RESULT"] = "passed"' \
+    journey_sandbox_command_fails "the action ends in failure"
   # Fail first, review never: the order this action had.
   mutation verdict-step-before-the-review \
     'v = step.("sandbox-verdict"); steps.delete(v); steps.insert(steps.index(step.("discover")), v)' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the step 'discover' runs"
   mutation verdict-step-before-the-uploads \
     'v = step.("sandbox-verdict"); steps.delete(v); steps.insert(steps.index(step.("process")) + 1, v)' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the step 'Upload reports artifact' runs"
 
   # --- the review surfaces of a failed sandbox run ---
-  mutation reports-artifact-step-removed 'steps.delete(step.("Upload reports artifact"))' journey_sandbox_command_fails
-  mutation discover-step-if-false 'step.("discover")["if"] = false' journey_sandbox_command_fails
+  mutation reports-artifact-step-removed 'steps.delete(step.("Upload reports artifact"))' \
+    journey_sandbox_command_fails "the reports artifact holds the SARIF report and the evidence index"
+  mutation discover-step-if-false 'step.("discover")["if"] = false' \
+    journey_sandbox_command_fails "the step 'discover' runs"
   mutation summary-is-told-there-is-no-sandbox 'step.("Write Job Summary")["env"]["SANDBOX_COMMAND_SET"] = "false"' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the job summary says the sandbox command failed"
   mutation comment-drops-the-sandbox-failure \
     'c = step.("Post or update PR comment"); c["with"]["body"] = c["with"]["body"].lines.reject { |line| line.include?("sandbox") }.join' \
-    journey_sandbox_command_fails
+    journey_sandbox_command_fails "the pull request comment names the sandbox failure"
   mutation baseline-is-written-after-a-failed-sandbox \
     'b = step.("prepare-baseline"); b["if"] = swap.(b["if"], %Q{ &&\nsteps.sandbox-governance.outputs.sandbox_result != \x27failed\x27}, "")' \
-    journey_sandbox_failure_writes_no_baseline
+    journey_sandbox_failure_writes_no_baseline "the step 'prepare-baseline' does not run"
 
   # --- the pull request comment after a failed gate ---
   mutation find-comment-needs-success-again \
     'c = step.("find-comment"); c["if"] = swap.(c["if"], %Q{ && (success() || steps.process.outputs.gate_failed == \x27true\x27)}, "")' \
-    journey_gate_failure_posts_comment
+    journey_gate_failure_posts_comment "the step 'find-comment' runs"
   mutation post-comment-needs-success-again \
     'c = step.("Post or update PR comment"); c["if"] = swap.(c["if"], %Q{ && (success() || steps.process.outputs.gate_failed == \x27true\x27)}, "")' \
-    journey_gate_failure_posts_comment
-  mutation post-comment-if-false 'step.("Post or update PR comment")["if"] = false' journey_gate_failure_posts_comment
+    journey_gate_failure_posts_comment "the step 'Post or update PR comment' runs"
+  mutation post-comment-if-false 'step.("Post or update PR comment")["if"] = false' \
+    journey_gate_failure_posts_comment "the step 'Post or update PR comment' runs"
   # always(): the comment would also follow a review that never completed.
   mutation find-comment-always \
     'c = step.("find-comment"); c["if"] = swap.(c["if"], %Q{(success() || steps.process.outputs.gate_failed == \x27true\x27)}, "always()")' \
-    journey_comment_controls
+    journey_comment_controls "no-comment-when-review-did-not-complete: the step 'find-comment' does not run"
   # continue-on-error on the gate: the job is green on findings at fail_on.
-  mutation review-step-continue-on-error 'step.("process")["continue-on-error"] = true' journey_gate_failure_posts_comment
+  mutation review-step-continue-on-error 'step.("process")["continue-on-error"] = true' \
+    journey_gate_failure_posts_comment "the action ends in failure"
 }
 
 if [[ "$failed" -gt 0 ]]; then
