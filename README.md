@@ -15,9 +15,10 @@ Use it when a step in your workflow already produces Assay evidence bundles
 when you want a command recorded under `assay sandbox` and that record reviewed
 ([from zero](#from-zero-to-evidence-in-ci)).
 
-The action does not capture MCP tool calls. A sandbox bundle records the
-filesystem, network and process effects of a command; an MCP tool decision is in
-a bundle only when a producer wrote it there. To fail a pull request on a denied
+The action does not capture MCP tool calls. A sandbox bundle records the file
+operations and executed programs the sandbox observed. It does not watch network
+egress or MCP tool calls; an MCP tool decision is in a bundle only when a
+producer wrote it there. To fail a pull request on a denied
 privileged tool call, use the
 [privileged-action PR gate](https://github.com/Rul1an/assay/blob/main/examples/privileged-action-gate/pr-gate.example.yml)
 in the Assay repository. It runs the enforcing proxy and uploads its deny
@@ -260,7 +261,7 @@ for usage, guardrails, and the feedback path.
 | `pack` | empty | Compliance pack(s) to apply, comma-separated: `eu-ai-act-baseline`, `soc2-baseline`, or a path such as `./custom.yaml` |
 | `attest` | `false` | Generate a SLSA-aligned artifact attestation for the evidence bundles. Needs `attestations: write` and `id-token: write`; runs only on a push to the default branch |
 | `attest-key` | empty | Ed25519 private key (PKCS#8 PEM) that signs the bundle's manifest as an in-toto/DSSE attestation through `assay evidence attest`. Pass it as a secret; empty disables the step |
-| `store` | empty | BYOS store URL for evidence push. The action accepts `s3://` only and needs an OIDC trust relationship for it |
+| `store` | empty | BYOS store URL for evidence push. The action accepts `s3://` only. It needs an OIDC trust relationship for the role and `id-token: write` in the workflow permissions |
 | `store_provider` | `auto` | Cloud provider for OIDC authentication: `aws`, or `auto` to detect it from an `s3://` URL. GCP and Azure are not supported yet |
 | `store_role` | empty | IAM role for OIDC authentication, for example `arn:aws:iam::ACCOUNT:role/ROLE` |
 | `store_region` | `us-east-1` | AWS region |
