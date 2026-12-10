@@ -1,5 +1,7 @@
 # MCP Tool Call Audit Trail in GitHub Actions
 
+> **Scope.** The workflow below uses `sandbox-command`, which records the filesystem, network and process effects of the test command. It does not capture MCP tool calls by itself: `assay.tool.decision` rows are in the bundle only when your run writes them through a producer. To fail a pull request on a denied privileged tool call, use the [privileged-action PR gate](https://github.com/Rul1an/assay/blob/main/examples/privileged-action-gate/pr-gate.example.yml). The bundle excerpt on this page has not been re-verified against `@v3`.
+
 *Last verified 2026-05-06 against `Rul1an/assay-action@v2` and `assay-cli` 3.9.1. Bundle excerpt below comes from `tests/fixtures/evidence/test-bundle.tar.gz` in the Assay repo.*
 
 You run an agent that calls MCP tools (filesystem, shell, network, custom servers) under a CI test suite. You want a record in the PR of which tools the agent invoked, against which subjects, with verdicts — reviewable by a human, downloadable, machine-readable.

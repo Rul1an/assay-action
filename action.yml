@@ -36,7 +36,7 @@
 #       badge_token: ${{ secrets.GIST_TOKEN }}
 
 name: 'Assay - AI Agent Security'
-description: 'Policy-as-code CI gate for AI agents: verify evidence bundles, run compliance packs, and publish SARIF to GitHub Security.'
+description: 'Review Assay evidence bundles in pull requests: verify, lint, upload SARIF, write a job summary and a reports artifact.'
 author: 'Assay Contributors'
 
 branding:
