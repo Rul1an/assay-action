@@ -195,6 +195,26 @@ cli_variant() { # <name> <bash lines run before the pass-through; $REAL is the C
   echo "error-level finding at the default threshold" >&2; exit 1; fi'
 }
 
+# The sandbox ran, and what it left at the bundle path is replaced: by a bundle without findings, or by a file that
+# is not a bundle. The exit code stays the command's.
+# shellcheck disable=SC2016 # Script text for the variants.
+{
+  case "$CLI_KIND" in
+    released) CLEAN_BUNDLE="cp \"$FIXTURES/clean.tar.gz\" \"\$bundle\"" ;;
+    *) CLEAN_BUNDLE=': > "$bundle"' ;;
+  esac
+  NOT_A_BUNDLE='echo "not a bundle" > "$bundle"'
+  REPLACE_BUNDLE='if [ "${1:-}" = "sandbox" ]; then
+  "$REAL" "$@"; code=$?
+  bundle=""; previous=""
+  for argument in "$@"; do [ "$previous" = "--bundle" ] && bundle=$argument; previous=$argument; done
+  WRITE_BUNDLE
+  exit "$code"
+fi'
+}
+cli_variant clean-bundle "${REPLACE_BUNDLE/WRITE_BUNDLE/$CLEAN_BUNDLE}"
+cli_variant unverifiable-bundle "${REPLACE_BUNDLE/WRITE_BUNDLE/$NOT_A_BUNDLE}"
+
 put_bundle() { # <warning|clean|unverifiable> <destination>
   mkdir -p "$(dirname "$2")"
   case "$CLI_KIND:$1" in
@@ -438,10 +458,16 @@ journey_sandbox_command_passes() {
   else
     fail "$JOURNEY: the sandbox bundle has error findings with this CLI ('$counts'), so Passed is not exercised"
   fi
-  if grep -Fq "Sandbox command failed" <<<"$(step_field "Post or update PR comment" .with.body)"; then
-    fail "$JOURNEY: the pull request comment reports a sandbox failure"
+  # The bundle has a finding, so the comment is written. A comment that was never written says nothing.
+  if [[ "$counts" =~ ^[0-9]+\ [0-9]+$ && "$counts" != "0 0" ]]; then
+    expect_run "Post or update PR comment"
+    if grep -Fq "Sandbox command failed" <<<"$(step_field "Post or update PR comment" .with.body)"; then
+      fail "$JOURNEY: the pull request comment reports a sandbox failure"
+    else
+      pass "$JOURNEY: the pull request comment reports no sandbox failure"
+    fi
   else
-    pass "$JOURNEY: the pull request comment reports no sandbox failure"
+    fail "$JOURNEY: the sandbox bundle has no error or warning with this CLI, so the comment is not exercised"
   fi
 }
 
@@ -506,6 +532,47 @@ journey_sandbox_failure_writes_no_baseline() {
     "$PUSH_TO_MAIN" || return 0
   expect_run prepare-baseline "Save baseline to cache"
   expect_action success
+}
+
+# The command fails and its bundle has no finding. The pull request still gets a comment, and it says why the run
+# is red. The same bundle from a command that passed gets none.
+journey_sandbox_failure_without_findings() {
+  new_journey sandbox-fails-without-findings
+  simulate "$WORK/cli-clean-bundle" '{"sandbox-command": "exit 3", "fail_on": "error"}' "$PULL_REQUEST" || return 0
+  check "$JOURNEY: the CLI reports no error and no warning on the bundle (control)" test \
+    "$(lint_counts "$J/ws/$SANDBOX_BUNDLE_IN_WORKSPACE" || true)" = "0 0"
+  expect_output findings_error 0
+  expect_output findings_warn 0
+  expect_run "Post or update PR comment"
+  check "$JOURNEY: the pull request comment names the sandbox failure" grep -Fq "Sandbox command failed" \
+    <<<"$(step_field "Post or update PR comment" .with.body)"
+  expect_outcome sandbox-verdict failure
+  expect_action failure
+
+  new_journey sandbox-passes-without-findings
+  simulate "$WORK/cli-clean-bundle" '{"sandbox-command": "true", "fail_on": "error"}' "$PULL_REQUEST" || return 0
+  expect_run find-comment
+  expect_no_run "Post or update PR comment"
+  expect_action success
+}
+
+# The command fails and what it left does not verify. The review stops there, as it does for any bundle that does
+# not verify, and the sandbox failure is still stated: the failing step does not wait for the steps before it.
+journey_sandbox_failure_with_unverifiable_bundle() {
+  new_journey sandbox-fails-unverifiable-bundle
+  simulate "$WORK/cli-unverifiable-bundle" '{"sandbox-command": "exit 3", "fail_on": "error"}' "$PULL_REQUEST" || return 0
+  expect_outcome process failure
+  check "$JOURNEY: the review step did not fail on its gate" test "$(step_field process .outputs.gate_failed)" = "null"
+  expect_output evidence_state rejected
+  expect_output verified false
+  expect_no_run upload-sarif "Upload reports artifact" "Post or update PR comment"
+  expect_run sandbox-verdict
+  expect_outcome sandbox-verdict failure
+  check "$JOURNEY: the failing step names the sandbox failure" log_says sandbox-verdict \
+    "::error title=Sandbox command failed::assay sandbox exited"
+  check "$JOURNEY: the job summary says the sandbox command failed" summary_says "**Sandbox command failed:**"
+  if summary_says "Passed"; then fail "$JOURNEY: the job summary says Passed"; else pass "$JOURNEY: the job summary never says Passed"; fi
+  expect_action failure
 }
 
 # One gate decides. A lint call that names no threshold would gate on the CLI default, whatever `fail_on` says.
@@ -600,6 +667,8 @@ JOURNEYS=(
   journey_sandbox_command_passes
   journey_sandbox_exits_4
   journey_sandbox_writes_no_bundle
+  journey_sandbox_failure_without_findings
+  journey_sandbox_failure_with_unverifiable_bundle
   journey_sandbox_failure_writes_no_baseline
   journey_one_gate_decides
   journey_gate_failure_posts_comment
@@ -639,7 +708,7 @@ make_mutant() { # <destination> <ruby change, or "nil" for none>
   ' "$REPO_ROOT/action.yml" "$1" "$2"
 }
 
-# Runs the journeys on a mutant, quietly. Prints the number of checks that failed.
+# Runs the journeys on a mutant, quietly. Leaves the number of checks that failed in FAILURES.
 failures_on() { # <name> <journey>...
   local name=$1 kept_failed=$failed kept_action=$ACTION count journey
   shift
@@ -748,8 +817,16 @@ fi
     'c = step.("Post or update PR comment"); c["with"]["body"] = c["with"]["body"].lines.reject { |line| line.include?("sandbox") }.join' \
     journey_sandbox_command_fails "the pull request comment names the sandbox failure"
   mutation baseline-is-written-after-a-failed-sandbox \
-    'b = step.("prepare-baseline"); b["if"] = swap.(b["if"], %Q{ &&\nsteps.sandbox-governance.outputs.sandbox_result != \x27failed\x27}, "")' \
+    'b = step.("prepare-baseline"); b["if"] = swap.(b["if"], %Q{ &&\n(inputs.sandbox-command == \x27\x27 || steps.sandbox-governance.outputs.sandbox_result == \x27passed\x27)}, "")' \
     journey_sandbox_failure_writes_no_baseline "the step 'prepare-baseline' does not run"
+  # Without always() the failing step waits for the steps before it, and says nothing when one of them failed.
+  mutation verdict-step-needs-success \
+    'v = step.("sandbox-verdict"); v["if"] = swap.(v["if"], "always() && ", "")' \
+    journey_sandbox_failure_with_unverifiable_bundle "the step 'sandbox-verdict' runs"
+  # A sandbox failure whose bundle has no finding leaves no comment.
+  mutation no-comment-for-a-sandbox-failure-without-findings \
+    'c = step.("Post or update PR comment"); c["if"] = swap.(c["if"], %Q{ || steps.sandbox-governance.outputs.sandbox_result == \x27failed\x27}, "")' \
+    journey_sandbox_failure_without_findings "sandbox-fails-without-findings: the step 'Post or update PR comment' runs"
 
   # --- the pull request comment after a failed gate ---
   mutation find-comment-needs-success-again \
