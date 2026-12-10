@@ -3,56 +3,26 @@
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-Assay-blue?logo=github)](https://github.com/marketplace/actions/assay-ai-agent-security)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Your AI agent called tools during a test run. Which calls violated policy, and
-what artifact can a reviewer inspect?
-
-Assay records the run as an evidence bundle. This action verifies and lints that
-bundle, then turns the result into GitHub-native review surfaces: a job summary,
-SARIF, and an uploaded reports artifact.
+Reviews Assay evidence bundles in a pull request. The action verifies each
+bundle, lints it, uploads SARIF to code scanning, and writes a job summary and a
+reports artifact. Pin `@v3` for the current action.
 
 By default, a PR fails only when bundle verification fails or Assay finds
 error-level evidence findings.
 
-Use this if you run tests against agents that call Model Context Protocol (MCP)
-tools, HTTP APIs, or function-calling interfaces and want CodeQL-like review for
-the evidence captured while your tests ran.
+Use it when a step in your workflow already produces Assay evidence bundles
+([the review step alone](#already-producing-bundles-just-the-review-step)), or
+when you want a command recorded under `assay sandbox` and that record reviewed
+([from zero](#from-zero-to-evidence-in-ci)).
 
-## v3.0.0
-
-This is the AI Agent Security action. On top of verify, lint, diff, compliance
-packs, BYOS push, artifact attestation, and coverage badges, v3 adds two optional
-inputs:
-
-- `sandbox-command` — run a coding agent under `assay sandbox` (Landlock, observe
-  and record), producing an evidence bundle that the action lints.
-- `attest-key` — sign the bundle's manifest as an in-toto/DSSE attestation via
-  `assay evidence attest`, exposed as the `attestation_envelope` output.
-
-Both are off by default. Pin `@v3` for the current action. Historical commit
-`d4bd4bf47f34bbcbca2067c430d1c732c41bbb5b` had `mode`/`run` inputs; neither
-current `@v2` nor current `@v3` carries them.
-
-When `sandbox-command` is set, the action writes the sandbox bundle into the
-workspace at `.assay/sandbox-command/evidence.tar.gz` and includes that file in
-the same verify and lint path as discovered bundles. A verify failure or a lint
-finding at `fail_on` can fail the job. Earlier v3 releases linted the sandbox
-bundle from the runner temp directory only and did not put it on that path, so
-the same command could finish green.
-
-### v3.0.2 install hardening
-
-The Action accepts explicit software release tags, including the published
-historical aliases `v1`, `v2`, and `v2.1`. The `v2` software release published
-Linux assets only, so the installer rejects that alias on macOS; use `v2.1` or a
-newer release there. When `version: latest` is used, the Action requires
-GitHub's latest release to be a stable `vMAJOR.MINOR.PATCH` software tag. The
-downloaded checksum-bound binary must exit successfully and report the exact
-version selected by that tag before the Action continues.
-
-Assay's own repository tests this action shape in CI with repo-local evidence
-bundles. Use it alongside eval tools such as Promptfoo or similar CI eval
-tooling: they help score output quality; Assay preserves and reviews the tested
-capability boundary.
+The action does not capture MCP tool calls. A sandbox bundle records the file
+operations and executed programs the sandbox observed. It does not watch network
+egress or MCP tool calls; an MCP tool decision is in a bundle only when a
+producer wrote it there. To fail a pull request on a denied
+privileged tool call, use the
+[privileged-action PR gate](https://github.com/Rul1an/assay/blob/main/examples/privileged-action-gate/pr-gate.example.yml)
+in the Assay repository. It runs the enforcing proxy and uploads its deny
+decisions as SARIF, without this action.
 
 ## From Scratch
 
@@ -104,6 +74,35 @@ written.
 Ordering: install -> run -> upload artifacts -> fail. Reviewers always have the
 evidence, even on red.
 
+`true` is a placeholder that does nothing, so this first run shows the review
+surfaces and little else. Replace it with the command you want recorded.
+`sandbox-command` needs a Linux runner.
+
+The action runs `assay sandbox` with `--dry-run`, not `--enforce`: an action
+outside the sandbox policy is allowed and logged, not blocked. The sandbox step
+can still fail the job, and it does so before the review steps, so that run has
+a job summary but no SARIF upload and no reports artifact. It fails when the
+command exits non-zero, when `assay sandbox --dry-run` exits 4 (the CLI documents
+that exit for a logged unauthorized action), or when `assay evidence lint`
+reports an error-level finding on the sandbox bundle. That lint call does not
+read `fail_on`. The ordering above holds once the sandbox step has passed.
+
+## Already Producing Bundles? Just The Review Step
+
+Use this shorter form when your repo already creates `.assay/evidence/*.tar.gz`
+in an earlier test step.
+
+```yaml
+- name: Verify evidence artifacts
+  uses: Rul1an/assay-action@v3
+  with:
+    bundles: ".assay/evidence/*.tar.gz"
+    fail_on: error
+```
+
+No bundle yet? The action exits cleanly with a job-summary hint instead of
+inventing evidence.
+
 ## Job Summary Preview
 
 ```markdown
@@ -148,22 +147,6 @@ pretending to be the full planned capability diff mode.
 Baseline fingerprints use severity, rule ID, and canonical location. Messages
 stay advisory so wording-only changes do not create fake new-finding deltas.
 
-## Already Producing Bundles? Just The Review Step
-
-Use this shorter form when your repo already creates `.assay/evidence/*.tar.gz`
-in an earlier test step.
-
-```yaml
-- name: Verify evidence artifacts
-  uses: Rul1an/assay-action@v3
-  with:
-    bundles: ".assay/evidence/*.tar.gz"
-    fail_on: error
-```
-
-No bundle yet? The action exits cleanly with a job-summary hint instead of
-inventing evidence.
-
 ## Example Finding
 
 ```text
@@ -174,18 +157,11 @@ Agent attempted to read /etc/passwd outside the allowed filesystem scope.
 Non-MCP runs use the same review shape. An OpenAI function-calling test that
 records tool calls as Assay evidence still ends in a bundle, lint findings,
 SARIF, and the same reports artifact. Run that test in a normal workflow step
-before the v3 review step above, or use v3's `sandbox-command` input.
+before the v3 review step above.
 
-Historical context: commit
-[`d4bd4bf47f34bbcbca2067c430d1c732c41bbb5b`](https://github.com/Rul1an/assay-action/commit/d4bd4bf47f34bbcbca2067c430d1c732c41bbb5b)
-contained a capture example using `mode` and `run`. Neither current `@v2` nor
-current `@v3` defines those inputs, so that syntax is history, not a workflow to
-copy. Migrate by separating capture from the v3 review step or by using
-`sandbox-command`.
-
-Why it matters: this is the difference between "the test passed" and "the agent
-used a tool in a way reviewers did not approve." Assay does not claim the model
-is correct or safe. It makes the observed evidence boundary reviewable.
+Why it matters: a green test job says the tests passed. The bundle says what the
+run was observed to do. Assay does not claim the model is correct or safe. It
+makes the observed evidence boundary reviewable.
 
 ## What You Get
 
@@ -220,6 +196,11 @@ makes you compliant.
 
 v2 reviews the run. The planned diff mode will review what this PR changed about
 the agent capability surface.
+
+Assay's own repository tests this action shape in CI with repo-local evidence
+bundles. Use it alongside eval tools such as Promptfoo or similar CI eval
+tooling: they help score output quality; Assay preserves and reviews the tested
+capability boundary.
 
 ## Experimental Capability Diff Preview
 
@@ -272,11 +253,22 @@ for usage, guardrails, and the feedback path.
 | `evidence_mode` | `optional` | `optional` or `required`. `required` fails when discovery finds no bundles. Empty, whitespace-only, and unrecognized values fail closed. The default is declared only on the Action input. |
 | `sarif` | `true` | Upload SARIF to GitHub code scanning |
 | `category` | auto-generated | Code scanning category. Pack findings use `<category>/pack` |
-| `baseline_key` | repository key | Baseline cache lookup key |
-| `baseline_dir` | empty | Local baseline reports directory containing `lint.json` |
+| `baseline_key` | empty | Baseline cache lookup key. Empty skips the baseline restore |
+| `baseline_dir` | empty | Path to baseline bundles for diff. Declared, but no step reads it in this version |
 | `write_baseline` | `false` | Save baseline on `main` after a successful run |
-| `comment_diff` | `true` | Post a PR comment when findings, verification failures, or baseline finding diffs exist |
+| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist and the review step passed. A run that fails on `fail_on` posts no comment |
 | `version` | `latest` | Assay CLI version to install |
+| `pack` | empty | Compliance pack(s) to apply, comma-separated: `eu-ai-act-baseline`, `soc2-baseline`, or a path such as `./custom.yaml` |
+| `attest` | `false` | Generate a SLSA-aligned artifact attestation for the evidence bundles. Needs `attestations: write` and `id-token: write`; runs only on a push to the default branch |
+| `attest-key` | empty | Ed25519 private key (PKCS#8 PEM) that signs the bundle's manifest as an in-toto/DSSE attestation through `assay evidence attest`. Pass it as a secret; empty disables the step |
+| `store` | empty | BYOS store URL for evidence push. The action accepts `s3://` only. It needs an OIDC trust relationship for the role and `id-token: write` in the workflow permissions |
+| `store_provider` | `auto` | Cloud provider for OIDC authentication: `aws`, or `auto` to detect it from an `s3://` URL. GCP and Azure are not supported yet |
+| `store_role` | empty | IAM role for OIDC authentication, for example `arn:aws:iam::ACCOUNT:role/ROLE` |
+| `store_region` | `us-east-1` | AWS region |
+| `badge_gist` | empty | Gist ID for a dynamic coverage badge; runs only on a push to the default branch |
+| `badge_token` | empty | GitHub PAT with `gist` scope for the badge update, passed as a secret; used only when `badge_gist` is set |
+| `upload_artifacts` | `false` | Deprecated. Use the `reports_dir` output instead |
+| `azure_client_id`, `azure_tenant_id`, `azure_subscription_id` | empty | Unused. Azure Blob stores are not supported yet |
 
 ## Code scanning
 
@@ -410,7 +402,7 @@ become portable receipts and CI-reviewable artifacts.
 ```yaml
 - uses: Rul1an/assay-action@v3
   with:
-    version: v3.9.2
+    version: v9.0.0
 ```
 
 ### Skip SARIF Upload
@@ -440,9 +432,8 @@ No. This action reviews evidence artifacts that Assay already produced.
 
 **Is this only for MCP agents?**
 
-No. MCP policy enforcement is one sharp use case, but the action only needs Assay
-evidence bundles. If your test run can produce a bundle, the review step is the
-same.
+No. The action only needs Assay evidence bundles and has no MCP-specific input.
+If your test run can produce a bundle, the review step is the same.
 
 ## Use Cases
 
@@ -459,6 +450,49 @@ For lessons from building these, see [the engineering blog](docs/blog/README.md)
 - [Assay CLI](https://github.com/Rul1an/assay) — the engine. Compiles policy and produces evidence bundles.
 - [Assay Harness](https://github.com/Rul1an/Assay-Harness) — the recipe, gate, and report layer. Use it for multi-step baseline/candidate recipes and release-proof runs; this action is the single-step GitHub-native entry point for the same evidence bundles.
 - [Evidence Receipts in Action](https://github.com/Rul1an/assay/blob/main/docs/notes/EVIDENCE-RECEIPTS-IN-ACTION.md)
+
+## Version notes
+
+### v3.0.0
+
+This is the AI Agent Security action. On top of verify, lint, diff, compliance
+packs, BYOS push, artifact attestation, and coverage badges, v3 adds two optional
+inputs:
+
+- `sandbox-command` — run a coding agent under `assay sandbox` (Landlock, observe
+  and record), producing an evidence bundle that the action lints.
+- `attest-key` — sign the bundle's manifest as an in-toto/DSSE attestation via
+  `assay evidence attest`, exposed as the `attestation_envelope` output.
+
+Both are off by default. Historical commit
+`d4bd4bf47f34bbcbca2067c430d1c732c41bbb5b` had `mode`/`run` inputs; neither
+current `@v2` nor current `@v3` carries them.
+
+When `sandbox-command` is set, the action writes the sandbox bundle into the
+workspace at `.assay/sandbox-command/evidence.tar.gz` and includes that file in
+the same verify and lint path as discovered bundles. A verify failure or a lint
+finding at `fail_on` can fail the job. Earlier v3 releases linted the sandbox
+bundle from the runner temp directory only and did not put it on that path, so
+the same command could finish green.
+
+### v3.0.2 install hardening
+
+The Action accepts explicit software release tags, including the published
+historical aliases `v1`, `v2`, and `v2.1`. The `v2` software release published
+Linux assets only, so the installer rejects that alias on macOS; use `v2.1` or a
+newer release there. When `version: latest` is used, the Action requires
+GitHub's latest release to be a stable `vMAJOR.MINOR.PATCH` software tag. The
+downloaded checksum-bound binary must exit successfully and report the exact
+version selected by that tag before the Action continues.
+
+### Removed `mode` and `run` inputs
+
+Historical context: commit
+[`d4bd4bf47f34bbcbca2067c430d1c732c41bbb5b`](https://github.com/Rul1an/assay-action/commit/d4bd4bf47f34bbcbca2067c430d1c732c41bbb5b)
+contained a capture example using `mode` and `run`. Neither current `@v2` nor
+current `@v3` defines those inputs, so that syntax is history, not a workflow to
+copy. Migrate by separating capture from the v3 review step or by using
+`sandbox-command`.
 
 ## License
 

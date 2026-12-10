@@ -1,16 +1,18 @@
 # MCP Tool Call Audit Trail in GitHub Actions
 
+> **Scope.** The workflow below uses `sandbox-command`, which records the file operations and executed programs the sandbox observes for the test command. It does not watch network egress or capture MCP tool calls: `assay.tool.decision` rows are in the bundle only when your run writes them through a producer. To fail a pull request on a denied privileged tool call, use the [privileged-action PR gate](https://github.com/Rul1an/assay/blob/main/examples/privileged-action-gate/pr-gate.example.yml). The bundle excerpt on this page has not been re-verified against `@v3`.
+
 *Last verified 2026-05-06 against `Rul1an/assay-action@v2` and `assay-cli` 3.9.1. Bundle excerpt below comes from `tests/fixtures/evidence/test-bundle.tar.gz` in the Assay repo.*
 
-You run an agent that calls MCP tools (filesystem, shell, network, custom servers) under a CI test suite. You want a record in the PR of which tools the agent invoked, against which subjects, with verdicts — reviewable by a human, downloadable, machine-readable.
+You run an agent that calls MCP tools (filesystem, shell, network, custom servers) under a CI test suite. You want a record in the PR of what that run did, reviewable by a human, downloadable and machine-readable.
 
-This page shows the workflow that produces that record, what the record looks like, and what it does and does not prove.
+This page shows the workflow that records the test command's file operations and executed programs under `assay sandbox` and reviews that record together with the evidence bundles your run writes directly under `.assay/evidence/`. The `bundles` glob in the workflow does not descend into subdirectories. It also shows what the record looks like and what it does and does not prove. Tool decisions are part of the record only when your run writes them into a bundle.
 
 ## Who this is for
 
 - You run pytest, vitest, or similar test suites against an agent in CI.
 - The agent invokes MCP tools, function-calling APIs, or other tool-shaped resources.
-- You need a PR-side artifact that says "these are the tools the agent actually called during this test run, against these subjects, under this policy."
+- You need a PR-side artifact that says what the run was observed to do: which files it touched and which programs it ran and, where your run records them, which network endpoints it contacted and which tools it called.
 
 ## What you get
 
@@ -25,7 +27,7 @@ This page shows the workflow that produces that record, what the record looks li
 - The agent is safe.
 - The policy is complete.
 - The recorded list of tool calls is exhaustive of all possible behaviors — only of what was observed under the test run.
-- `assay sandbox` / `sandbox-command` captures an exhaustive MCP tool-call inventory beyond the observed filesystem, network, and process surface.
+- `assay sandbox` / `sandbox-command` captures an exhaustive MCP tool-call inventory beyond the file operations and executed programs it observed.
 
 ## One workflow
 
@@ -60,7 +62,7 @@ jobs:
           fail_on: error
 ```
 
-The action installs the released Assay CLI binary, runs your test command under `assay sandbox` (Landlock observe-and-record), verifies the produced bundles, projects findings to SARIF, and uploads the named reports artifact before failing the PR if `fail_on` was triggered. The sandbox records observed filesystem, network, and process effects under the active profile; it does not claim an exhaustive MCP tool-call inventory beyond that observed surface.
+The action installs the released Assay CLI binary, runs your test command under `assay sandbox` (Landlock observe-and-record), verifies the produced bundles, projects findings to SARIF, and uploads the named reports artifact before failing the PR if `fail_on` was triggered. The sandbox records the file operations and executed programs it observed under the active profile. It does not watch network egress, and it does not claim an exhaustive MCP tool-call inventory.
 
 ## Canonical artifact
 
@@ -86,7 +88,7 @@ A bundle is `.tar.gz` containing `manifest.json` and `events.ndjson`. Tool-call 
 }
 ```
 
-Capability event types that may appear in evidence bundles. A `sandbox-command` run observes filesystem, network, and process effects under the active profile; MCP `assay.tool.decision` rows appear only when a producer emits them — not as a claimed exhaustive tool-call capture by this action alone:
+Capability event types that may appear in evidence bundles. A `sandbox-command` run records file operations and executed programs under the active profile and does not watch network egress; `assay.net.connect` and MCP `assay.tool.decision` rows appear only when a producer emits them — not as a claimed exhaustive tool-call capture by this action alone:
 
 | Event type | Subject means |
 |---|---|
