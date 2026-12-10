@@ -79,13 +79,27 @@ surfaces and little else. Replace it with the command you want recorded.
 `sandbox-command` needs a Linux runner.
 
 The action runs `assay sandbox` with `--dry-run`, not `--enforce`: an action
-outside the sandbox policy is allowed and logged, not blocked. The sandbox step
-can still fail the job, and it does so before the review steps, so that run has
-a job summary but no SARIF upload and no reports artifact. It fails when the
-command exits non-zero, when `assay sandbox --dry-run` exits 4 (the CLI documents
-that exit for a logged unauthorized action), or when `assay evidence lint`
-reports an error-level finding on the sandbox bundle. That lint call does not
-read `fail_on`. The ordering above holds once the sandbox step has passed.
+outside the sandbox policy is allowed and logged, not blocked. The sandbox
+command can still fail the job: when it exits non-zero, or when
+`assay sandbox --dry-run` exits 4 (the CLI documents that exit for a logged
+unauthorized action). The bundle the sandbox wrote is reviewed first, like any
+other bundle: verified, linted against `fail_on`, uploaded as SARIF and kept in
+the reports artifact. The job then fails in the `Sandbox verdict` step, which
+names the exit code, and the job summary says that the sandbox command failed.
+`fail_on` is the only lint gate on the sandbox bundle.
+
+If the sandbox wrote no bundle, there is nothing to review. The job fails
+whatever the sandbox exited with, and the job summary says that the run
+reviewed nothing. That is not a clean result.
+
+One red run has no SARIF upload and no reports artifact: a bundle that fails
+verification stops the review, and the job summary counts the bundles that
+failed.
+
+In v3.5.0 and earlier, a failed sandbox command failed the job before the
+review, so that run had a job summary but no SARIF upload and no reports
+artifact, and the sandbox step also linted the bundle itself without reading
+`fail_on`.
 
 ## Already Producing Bundles? Just The Review Step
 
@@ -248,7 +262,7 @@ for usage, guardrails, and the feedback path.
 | Input | Default | Description |
 | --- | --- | --- |
 | `bundles` | auto-discover | Glob pattern for evidence bundles |
-| `sandbox-command` | empty | Linux-only command to run under `assay sandbox`; empty disables sandbox capture |
+| `sandbox-command` | empty | Linux-only command to run under `assay sandbox`; empty disables sandbox capture. When the command fails, its bundle is still reviewed and the job fails after the review |
 | `fail_on` | `error` | Fail threshold: `error`, `warn` (or `warning`), `info`, `none`. The CLI validates the value. |
 | `evidence_mode` | `optional` | `optional` or `required`. `required` fails when discovery finds no bundles. Empty, whitespace-only, and unrecognized values fail closed. The default is declared only on the Action input. |
 | `sarif` | `true` | Upload SARIF to GitHub code scanning |
@@ -256,7 +270,7 @@ for usage, guardrails, and the feedback path.
 | `baseline_key` | empty | Baseline cache lookup key. Empty skips the baseline restore |
 | `baseline_dir` | empty | Path to baseline bundles for diff. Declared, but no step reads it in this version |
 | `write_baseline` | `false` | Save baseline on `main` after a successful run |
-| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist and the review step passed. A run that fails on `fail_on` posts no comment |
+| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist, also when `fail_on` fails the job, and when the sandbox command failed and left a bundle. A review that stopped before it counted findings (a bundle that does not verify) posts no comment, and neither does a run without any bundle. In v3.5.0 and earlier, a run that failed on `fail_on` posted no comment |
 | `version` | `latest` | Assay CLI version to install |
 | `pack` | empty | Compliance pack(s) to apply, comma-separated: `eu-ai-act-baseline`, `soc2-baseline`, or a path such as `./custom.yaml` |
 | `attest` | `false` | Generate a SLSA-aligned artifact attestation for the evidence bundles. Needs `attestations: write` and `id-token: write`; runs only on a push to the default branch |
@@ -286,7 +300,8 @@ the CLI version, and only the first bundle's findings were uploaded. Alerts file
 categories do not close on their own; delete the old analyses, or dismiss the alerts, once.
 
 The lint analysis is uploaded also when `fail_on` fails the job, and the pack step, the pack
-analysis and the reports artifact follow such a job too. A job that fails before the review
+analysis and the reports artifact follow such a job too. A job that fails on its sandbox command
+uploads them as well: that failure is applied after the review. A job that fails before the review
 completed (a bundle that does not verify) uploads nothing. If you remove `pack` later, the
 pack analysis is no longer uploaded and its open alerts stay open; delete that analysis, or dismiss
 the alerts.
