@@ -62,7 +62,7 @@ jobs:
           fail_on: error
 ```
 
-The action installs the released Assay CLI binary, runs your test command under `assay sandbox` (Landlock observe-and-record), verifies the produced bundles, projects findings to SARIF, and uploads the named reports artifact before failing the PR if `fail_on` was triggered. The sandbox records observed filesystem, network, and process effects under the active profile; it does not claim an exhaustive MCP tool-call inventory beyond that observed surface.
+The action installs the released Assay CLI binary, runs your test command under `assay sandbox` (Landlock observe-and-record), verifies the produced bundles, projects findings to SARIF, and uploads the named reports artifact before failing the PR if `fail_on` was triggered. The sandbox records the file operations and executed programs it observed under the active profile. It does not watch network egress, and it does not claim an exhaustive MCP tool-call inventory.
 
 ## Canonical artifact
 
