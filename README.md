@@ -75,8 +75,16 @@ evidence, even on red.
 
 `true` is a placeholder that does nothing, so this first run shows the review
 surfaces and little else. Replace it with the command you want recorded.
-`sandbox-command` needs a Linux runner. The sandbox observes and records; this
-action does not run it in enforcing mode.
+`sandbox-command` needs a Linux runner.
+
+The action runs `assay sandbox` with `--dry-run`, not `--enforce`: an action
+outside the sandbox policy is allowed and logged, not blocked. The sandbox step
+can still fail the job, and it does so before the review steps, so that run has
+a job summary but no SARIF upload and no reports artifact. It fails when the
+command exits non-zero, when `assay sandbox --dry-run` exits 4 (the CLI documents
+that exit for a logged unauthorized action), or when `assay evidence lint`
+reports an error-level finding on the sandbox bundle. That lint call does not
+read `fail_on`. The ordering above holds once the sandbox step has passed.
 
 ## Already Producing Bundles? Just The Review Step
 
@@ -244,10 +252,10 @@ for usage, guardrails, and the feedback path.
 | `evidence_mode` | `optional` | `optional` or `required`. `required` fails when discovery finds no bundles. Empty, whitespace-only, and unrecognized values fail closed. The default is declared only on the Action input. |
 | `sarif` | `true` | Upload SARIF to GitHub code scanning |
 | `category` | auto-generated | Code scanning category. Pack findings use `<category>/pack` |
-| `baseline_key` | repository key | Baseline cache lookup key |
-| `baseline_dir` | empty | Local baseline reports directory containing `lint.json` |
+| `baseline_key` | empty | Baseline cache lookup key. Empty skips the baseline restore |
+| `baseline_dir` | empty | Path to baseline bundles for diff. Declared, but no step reads it in this version |
 | `write_baseline` | `false` | Save baseline on `main` after a successful run |
-| `comment_diff` | `true` | Post a PR comment when findings, verification failures, or baseline finding diffs exist |
+| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist |
 | `version` | `latest` | Assay CLI version to install |
 | `pack` | empty | Compliance pack(s) to apply, comma-separated: `eu-ai-act-baseline`, `soc2-baseline`, or a path such as `./custom.yaml` |
 | `attest` | `false` | Generate a SLSA-aligned artifact attestation for the evidence bundles. Needs `attestations: write` and `id-token: write`; runs only on a push to the default branch |

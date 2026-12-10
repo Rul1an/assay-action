@@ -4,15 +4,15 @@
 
 *Last verified 2026-05-06 against `Rul1an/assay-action@v2` and `assay-cli` 3.9.1. Bundle excerpt below comes from `tests/fixtures/evidence/test-bundle.tar.gz` in the Assay repo.*
 
-You run an agent that calls MCP tools (filesystem, shell, network, custom servers) under a CI test suite. You want a record in the PR of which tools the agent invoked, against which subjects, with verdicts — reviewable by a human, downloadable, machine-readable.
+You run an agent that calls MCP tools (filesystem, shell, network, custom servers) under a CI test suite. You want a record in the PR of what that run did, reviewable by a human, downloadable and machine-readable.
 
-This page shows the workflow that produces that record, what the record looks like, and what it does and does not prove.
+This page shows the workflow that records the test command's filesystem, network and process effects under `assay sandbox` and reviews that record together with any evidence bundle your run writes itself. It also shows what the record looks like and what it does and does not prove. Tool decisions are part of the record only when your run writes them into a bundle.
 
 ## Who this is for
 
 - You run pytest, vitest, or similar test suites against an agent in CI.
 - The agent invokes MCP tools, function-calling APIs, or other tool-shaped resources.
-- You need a PR-side artifact that says "these are the tools the agent actually called during this test run, against these subjects, under this policy."
+- You need a PR-side artifact that says what the run was observed to do: which files, network endpoints and processes it touched and, where your run records them, which tools it called.
 
 ## What you get
 
