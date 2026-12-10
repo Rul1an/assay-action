@@ -312,6 +312,59 @@ else
   pass "job summary: a gate failure on a warning never shows Passed"
 fi
 
+# The sandbox command is reviewed like any other evidence, and its own failure is stated. The review of the bundle
+# can be clean while the command failed: that summary is not a pass, and it says why.
+job_summary_sandbox() { # <found> <sandbox command set> <sandbox result> <sandbox failure text>; prints the summary
+  local out="$WORK/job-summary-$RANDOM.md"
+  : > "$out"
+  env -i PATH="/usr/bin:/bin" GITHUB_STEP_SUMMARY="$out" GITHUB_ACTION_PATH="$REPO_ROOT" FOUND="$1" COUNT=1 \
+    PROCESS_OUTCOME=success VERIFIED=true VERIFIED_COUNT=1 FAILED_COUNT=0 ERRORS=0 WARNS=0 \
+    SARIF_UPLOADED="" SARIF_ENABLED=false NEW_FINDINGS="" BASELINE_FOUND="" \
+    SANDBOX_COMMAND_SET="$2" SANDBOX_RESULT="$3" SANDBOX_FAILURE="$4" bash "$WORK/job-summary.sh"
+  cat "$out"
+}
+summary_sandbox_ok=$(job_summary_sandbox true true passed "")
+if grep -q '^\*\*Status:\*\* Passed$' <<<"$summary_sandbox_ok" && ! grep -q 'Sandbox command failed' <<<"$summary_sandbox_ok"; then
+  pass "job summary: a sandbox command that passed, with a clean review, shows Passed (control)"
+else
+  fail "job summary: a passed sandbox command with a clean review does not show Passed, or reports a failure"
+fi
+summary_sandbox_failed=$(job_summary_sandbox true true failed "assay sandbox exited 3.")
+if grep -q 'Passed' <<<"$summary_sandbox_failed"; then
+  fail "job summary: shows Passed although the sandbox command failed"
+else
+  pass "job summary: a failed sandbox command never shows Passed, also when the review of its bundle is clean"
+fi
+if grep -Fq '**Sandbox command failed:** assay sandbox exited 3.' <<<"$summary_sandbox_failed"; then
+  pass "job summary: a failed sandbox command is stated with its reason"
+else
+  fail "job summary: a failed sandbox command is not stated"
+fi
+# A sandbox step that reported nothing has not passed.
+summary_sandbox_silent=$(job_summary_sandbox true true "" "")
+if grep -q 'Passed' <<<"$summary_sandbox_silent" || ! grep -q 'Sandbox command failed' <<<"$summary_sandbox_silent"; then
+  fail "job summary: a sandbox step that reported no result reads as a pass"
+else
+  pass "job summary: a sandbox step that reported no result is shown as failed"
+fi
+# The sandbox wrote no bundle and nothing else was found: that is a run without evidence, not a repository that
+# still has to set evidence up.
+summary_sandbox_empty=$(job_summary_sandbox false true failed "assay sandbox exited 2 and wrote no evidence bundle.")
+if grep -q '^### No Evidence To Review$' <<<"$summary_sandbox_empty" \
+  && grep -Fq '**Sandbox command failed:** assay sandbox exited 2 and wrote no evidence bundle.' <<<"$summary_sandbox_empty" \
+  && ! grep -q 'To generate evidence bundles' <<<"$summary_sandbox_empty"; then
+  pass "job summary: a sandbox that wrote no bundle is a run without evidence, with the reason"
+else
+  fail "job summary: a sandbox that wrote no bundle reads as a repository without evidence set up"
+fi
+summary_no_sandbox=$(job_summary_sandbox false false "" "")
+if grep -q '^### No Evidence Bundles Found$' <<<"$summary_no_sandbox" && grep -q 'To generate evidence bundles' <<<"$summary_no_sandbox" \
+  && ! grep -q 'Sandbox command failed' <<<"$summary_no_sandbox"; then
+  pass "job summary: without a sandbox command an empty discovery still gets the setup hint (control)"
+else
+  fail "job summary: an empty discovery without a sandbox command lost its setup hint"
+fi
+
 # The Job Summary shows the pack outputs. With no score from the CLI it must not print one.
 step_script "Write v2.1 Job Summary additions" > "$WORK/summary.sh"
 : > "$WORK/summary.md"

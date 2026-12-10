@@ -243,6 +243,10 @@ check_runs "the required sandbox job runs the verdict contract with the installe
 # shellcheck disable=SC2016
 check_runs "the required sandbox job runs this contract with the installed CLI" \
   'ASSAY_BIN_DIR="$(dirname "$(command -v assay)")" bash scripts/test_counts_agreement_contract.sh'
+# The red-run contract has a leg that needs no CLI. Its journeys through the real `assay sandbox` run only here.
+# shellcheck disable=SC2016
+check_runs "the required sandbox job runs the red-run contract with the installed CLI" \
+  'ASSAY_BIN_DIR="$(dirname "$(command -v assay)")" bash scripts/test_red_run_evidence_contract.sh'
 
 # The candidate lane runs the verdict contract on the tagged action with the CLI the action installed, after the
 # sandbox review. With the latest CLI the run requires the list of rules not run, so a tag is proven on a real CLI
