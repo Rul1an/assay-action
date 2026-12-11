@@ -478,6 +478,57 @@ assert all("/" not in p[:1] and ".." not in p.split("/") for p in paths), paths
   pass "sandbox bundle enters the same index"
 }
 
+# The staged path names the sandbox bundle of the run that staged it. A file found there by a bundles pattern, in a
+# run that staged nothing, is a discovered bundle: the index does not call it the evidence of a sandbox command.
+test_staged_path_is_sandbox_evidence_only_when_staged() {
+  local ws bundles out
+  ws="$(new_workspace)"
+  bundles="$ws/bundles.txt"
+  write_bundle "$ws/.assay/sandbox-command/evidence.tar.gz" "left-by-an-earlier-use"
+  printf '%s\n' ".assay/sandbox-command/evidence.tar.gz" >"$bundles"
+  out="$ws/out.txt"
+  : >"$out"
+  if ! run_index "$ws" "optional" "$bundles" "" "$out" >"$ws/log.txt" 2>&1; then
+    fail "a bundle at the staged path could not be indexed"
+    return
+  fi
+  if ! python3 -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert [(b["path"], b["source"]) for b in d["bundles"]] == [(".assay/sandbox-command/evidence.tar.gz", "discovered")], d["bundles"]
+' "$ws/.assay-reports/evidence-index.json"
+  then
+    fail "a bundle this run did not stage is indexed as sandbox_command evidence"
+    return
+  fi
+  pass "a bundle at the staged path that this run did not stage is indexed as discovered"
+}
+
+# Before a run produces its own sandbox bundle it removes the copy an earlier use staged, and nothing else.
+test_unstage_sandbox() {
+  local ws
+  ws="$(new_workspace)"
+  write_bundle "$ws/.assay/sandbox-command/evidence.tar.gz" "left-by-an-earlier-use"
+  write_bundle "$ws/.assay/evidence/kept.tar.gz" "kept"
+  if ! WORKSPACE="$ws" bash "$INDEX_SH" unstage-sandbox >"$ws/log.txt" 2>&1; then
+    fail "unstage-sandbox failed on a workspace with a staged copy"
+    return
+  fi
+  if [[ -e "$ws/.assay/sandbox-command/evidence.tar.gz" ]]; then
+    fail "unstage-sandbox left the staged copy in the workspace"
+    return
+  fi
+  if [[ ! -f "$ws/.assay/evidence/kept.tar.gz" ]]; then
+    fail "unstage-sandbox removed a bundle that is not the staged copy"
+    return
+  fi
+  if ! WORKSPACE="$ws" bash "$INDEX_SH" unstage-sandbox >"$ws/log.txt" 2>&1; then
+    fail "unstage-sandbox failed on a workspace without a staged copy"
+    return
+  fi
+  pass "unstage-sandbox removes the staged copy and nothing else"
+}
+
 test_mutation_between_index_and_verify() {
   local ws bundles out
   ws="$(new_workspace)"
@@ -1012,6 +1063,8 @@ run_positive_suite() {
   test_100_bundles_at_cap
   test_101st_fail_closed
   test_sandbox_parity
+  test_staged_path_is_sandbox_evidence_only_when_staged
+  test_unstage_sandbox
   test_mutation_between_index_and_verify
   test_determinism
   test_safe_paths
@@ -1091,6 +1144,32 @@ old = 'if [[ -n "${SANDBOX_BUNDLE:-}" && -f "$SANDBOX_BUNDLE" ]]; then'
 if old not in text:
     raise SystemExit("sandbox union owner not found")
 p.write_text(text.replace(old, "if false; then", 1))
+PY
+}
+
+mut_staged_path_always_sandbox() {
+  python3 - "$INDEX_SH" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+old = 'if [[ -n "$staged" && "$rel" == "$staged" ]]; then'
+if old not in text:
+    raise SystemExit("sandbox source rule not found")
+p.write_text(text.replace(old, 'if [[ "$rel" == "$SANDBOX_REL" ]]; then', 1))
+PY
+}
+
+mut_unstage_keeps_copy() {
+  python3 - "$INDEX_SH" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+old = '  rm -f "${WORKSPACE}/${SANDBOX_REL}"\n'
+if old not in text:
+    raise SystemExit("unstage rule not found")
+p.write_text(text.replace(old, "  :\n", 1))
 PY
 }
 
@@ -1344,6 +1423,8 @@ run_mutations() {
 
   mutate_expect_fail "restore-head-100" mut_head_100
   mutate_expect_fail "omit-sandbox" mut_omit_sandbox
+  mutate_expect_fail "staged-path-always-sandbox" mut_staged_path_always_sandbox
+  mutate_expect_fail "unstage-keeps-copy" mut_unstage_keeps_copy
   mutate_expect_fail "unknown-mode-accepted" mut_unknown_mode
   mutate_expect_fail "empty-mode-defaults-optional" mut_empty_mode_defaults_optional
   mutate_expect_fail "manufacture-absent" mut_manufacture_absent

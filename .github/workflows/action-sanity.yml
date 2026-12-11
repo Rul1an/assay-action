@@ -49,6 +49,9 @@ jobs:
       - name: Verify evidence index contract
         run: bash scripts/test_evidence_index_contract.sh
 
+      - name: Verify red-run evidence contract
+        run: bash scripts/test_red_run_evidence_contract.sh
+
       - name: Verify published-tag canary contract
         run: bash scripts/test_published_tag_canary_contract.sh
 
@@ -242,6 +245,10 @@ jobs:
         shell: bash
         run: ASSAY_BIN_DIR="$(dirname "$(command -v assay)")" bash scripts/test_code_scanning_contract.sh
 
+      - name: Verify the red-run evidence contract
+        shell: bash
+        run: ASSAY_BIN_DIR="$(dirname "$(command -v assay)")" bash scripts/test_red_run_evidence_contract.sh
+
   # Not a required context. The conditions that let the pack step follow a failed lint gate are
   # GitHub expressions; the contract test reads them, and this job evaluates them on a runner.
   lint-gate-then-pack:
@@ -283,6 +290,115 @@ jobs:
           test "$PACK_STATUS" = "success"
           test "$PACK_APPLIED" = "cli-verdict-fixture@1.0.0"
           test -f .assay-reports/pack-lint.sarif
+
+  # Not a required context. Whether the review follows a failed sandbox command is decided by the
+  # conditions of the action's steps, which are GitHub expressions. The red-run contract reads them
+  # with its own reader; this job has a runner evaluate them.
+  sandbox-failure-then-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run a failing command under the sandbox, with a pack
+        id: review
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ env.ASSAY_PINNED_VERSION }}
+          sandbox-command: "exit 3"
+          fail_on: none
+          pack: ./scripts/fixtures/cli-verdict/failing-pack.yaml
+          sarif: false
+          comment_diff: false
+
+      - name: Assert the sandbox failed the step and its bundle was still reviewed
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.review.outcome }}
+          EVIDENCE_STATE: ${{ steps.review.outputs.evidence_state }}
+          VERIFIED: ${{ steps.review.outputs.verified }}
+          INDEX_PATH: ${{ steps.review.outputs.evidence_index_path }}
+          SARIF_PATH: ${{ steps.review.outputs.sarif_path }}
+          PACK_STATUS: ${{ steps.review.outputs.pack_status }}
+          FINDINGS_ERROR: ${{ steps.review.outputs.findings_error }}
+          FINDINGS_WARN: ${{ steps.review.outputs.findings_warn }}
+        run: |
+          set -euo pipefail
+          echo "outcome=$OUTCOME evidence_state=$EVIDENCE_STATE verified=$VERIFIED pack_status=$PACK_STATUS"
+          # fail_on is none, so no finding can fail the step: the failure is the sandbox command's.
+          test "$OUTCOME" = "failure"
+          # The bundle the failing command left was indexed and verified.
+          test "$EVIDENCE_STATE" = "verified"
+          test "$VERIFIED" = "true"
+          python3 -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["complete"] is True
+          assert [(b["path"], b["source"], b["integrity"]) for b in d["bundles"]] == [
+              (".assay/sandbox-command/evidence.tar.gz", "sandbox_command", "verified")], d["bundles"]
+          ' "$INDEX_PATH"
+          # It was linted, and the report code scanning would take was written.
+          test "$(jq '.runs | length' "$SARIF_PATH")" = "1"
+          # The steps after the review ran: the pack step's outputs exist only when it did.
+          test "$PACK_STATUS" = "success"
+          test -f .assay-reports/pack-lint.sarif
+          # The counts are the CLI's own for that bundle.
+          bash scripts/assert_counts_match_cli.sh .assay/sandbox-command/evidence.tar.gz
+
+  # Not a required context, and only on pull requests from this repository: the token of a fork
+  # cannot write a comment. The action posts or updates its own comment on the pull request that
+  # runs this job, which is the thing under test: a review that fails on fail_on still comments.
+  gate-failure-comment:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+
+      - name: Review a bundle with a warning at fail_on warn, with the comment on
+        id: review
+        continue-on-error: true
+        uses: ./
+        with:
+          version: ${{ env.ASSAY_PINNED_VERSION }}
+          bundles: scripts/fixtures/cli-verdict/warning.tar.gz
+          fail_on: warn
+          sarif: false
+          comment_diff: true
+
+      - name: Assert the failed gate left its comment on the pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.review.outcome }}
+          FINDINGS_WARN: ${{ steps.review.outputs.findings_warn }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "outcome=$OUTCOME findings_warn=$FINDINGS_WARN"
+          # The step failed, and on the lint gate: a warning was counted at fail_on warn.
+          test "$OUTCOME" = "failure"
+          test "$FINDINGS_WARN" -ge 1
+          # One comment has to carry all of it: the marker, this run's warning count, and the link
+          # to this attempt of this run. A rerun keeps the run id, so a link without the attempt
+          # would be satisfied by the comment an earlier attempt wrote.
+          LINK="/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT)"
+          MATCHES="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body | @json' \
+            | jq -s --arg link "$LINK" --arg count "| Warnings | $FINDINGS_WARN |" \
+              '[.[] | select(contains("<!-- assay-report -->") and contains($link) and contains($count))] | length')"
+          echo "comments with the marker, the link to this attempt and the warning count: $MATCHES"
+          test "$MATCHES" = "1"
 
   required-zero-pr:
     if: github.event_name == 'pull_request'

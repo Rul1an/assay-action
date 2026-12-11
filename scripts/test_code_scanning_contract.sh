@@ -390,8 +390,16 @@ if out=$(ruby -ryaml -e '
   pack = steps.find { |s| s["id"] == "pack-lint" }
   abort("the pack step must not run after a review step that failed for another reason") if
     pack["if"].to_s.include?("always()") || pack["if"].to_s.include?("failure()")
+  # The pull request that fails on its findings is the one whose comment is wanted.
+  find = steps.find { |s| s["id"] == "find-comment" } or abort("no find-comment step")
+  post = steps.find { |s| s["name"] == "Post or update PR comment" } or abort("no step that posts the pull request comment")
+  {"the step that finds the pull request comment" => find, "the step that posts the pull request comment" => post}.each do |label, step|
+    abort("#{label} must also run after a review step that failed on its gate") unless step["if"].to_s.include?(marker)
+    abort("#{label} must not run after a review step that failed for another reason") if
+      step["if"].to_s.include?("always()") || step["if"].to_s.include?("failure()")
+  end
 ' "$ACTION" 2>&1); then
-  pass "gate: the pack step, the pack upload and the reports artifact follow a failed lint gate"
+  pass "gate: the pack step, the pack upload, the reports artifact and the pull request comment follow a failed lint gate"
 else
   fail "gate: $out"
 fi
