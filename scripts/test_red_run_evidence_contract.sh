@@ -436,6 +436,8 @@ reader_check "an output that was written is compared as text, without regard to 
   'cond.("steps.s.outputs.flag == \x27true\x27") && !cond.("steps.s.outputs.zero != \x270\x27")'
 reader_check "format() fills its placeholders" success \
   'cond.("format(\x27refs/heads/{0}\x27, \x27main\x27) == \x27refs/heads/main\x27")'
+reader_check "contains() finds text in text, without regard to case, and nothing in a value that was never written" success \
+  'cond.("contains(steps.s.outputs.flag, \x27RU\x27)") && !cond.("contains(steps.s.outputs.flag, \x27x\x27)") && !cond.("contains(steps.s.outputs.missing, \x27x\x27)")'
 reader_check "if: false never runs" success '!cond.(false)'
 reader_check "a function it does not model stops the reader" success 'refused.("hashFiles(\x27x\x27) == \x27\x27")'
 reader_check "an input the action does not declare stops the reader" success 'refused.("inputs.typo == \x27\x27")'
@@ -712,8 +714,9 @@ journey_sandbox_failure_with_unverifiable_bundle() {
 journey_one_gate_decides() {
   new_journey one-gate-decides-at-none
   simulate "$WORK/cli-error-finding" '{"sandbox-command": "true", "fail_on": "none"}' "$PULL_REQUEST" || return 0
+  # The oracle reads the bundle where the sandbox wrote it, which is there whatever the action did next.
   local counts
-  counts="$(lint_counts "$J/ws/$SANDBOX_BUNDLE_IN_WORKSPACE" "$WORK/cli-error-finding" || true)"
+  counts="$(lint_counts "$J/tmp/assay-coding-agent.tar.gz" "$WORK/cli-error-finding" || true)"
   if [[ ! "$counts" =~ ^[1-9][0-9]*\ [0-9]+$ ]]; then
     fail "$JOURNEY: this CLI variant reports '$counts' for the sandbox bundle, so no error-level finding is at stake"
     return 0
@@ -879,6 +882,21 @@ journey_reports_artifact_after_a_failed_upload() {
   expect_outcome upload-sarif failure
   expect_run "Upload reports artifact"
   expect_action failure
+
+  # The same for the upload of the pack findings. The stand-in CLI has no packs, so this part needs a released CLI.
+  [[ "$CLI_KIND" == "released" ]] || return 0
+  new_journey pack-sarif-upload-fails
+  put_bundle clean "$J/ws/.assay/evidence/c.tar.gz"
+  cp "$FIXTURES/failing-pack.yaml" "$J/ws/failing-pack.yaml"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "none", pack: "./failing-pack.yaml"}' <<<"$REVIEW")" "$PULL_REQUEST" \
+    '{"upload-pack-sarif": {"outcome": "failure"}}' || return 0
+  expect_outcome pack-lint success
+  expect_outcome upload-sarif success
+  expect_outcome upload-pack-sarif failure
+  expect_run "Upload reports artifact"
+  check "$JOURNEY: the reports artifact holds the pack report that was not uploaded" test \
+    "$(step_field "Upload reports artifact" '[.files[]? | select(. == "pack-code-scanning.sarif")] | length')" = "1"
+  expect_action failure
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -960,7 +978,8 @@ journey_gate_failure_at_info_posts_comment() {
 # A comment an earlier run left is brought up to date, also by a run that has nothing to report. Without that, a
 # pull request that recovered keeps saying that its sandbox command failed.
 journey_existing_comment_is_updated() {
-  local existing='{"find-comment": {"outputs": {"comment-id": "999"}}}' body
+  # The comment of an earlier run, with the link an earlier version of the action wrote.
+  local existing='{"find-comment": {"outputs": {"comment-id": "999", "comment-body": "<!-- assay-report -->\n[Job Summary](https://github.example/example/consumer/actions/runs/7)."}}}' body
   new_journey comment-is-updated-after-recovery
   simulate "$WORK/cli-clean-bundle" '{"sandbox-command": "true", "fail_on": "error"}' "$PULL_REQUEST" "$existing" || return 0
   expect_output findings_error 0
@@ -992,6 +1011,52 @@ journey_existing_comment_is_updated() {
   simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$PULL_REQUEST" "$existing" || return 0
   expect_outcome process failure
   expect_no_run find-comment "Post or update PR comment"
+}
+
+# One comment is shared by every job of a run that uses the action. A job with nothing to report does not
+# overwrite what another job of the same run wrote: that may be the report of a failure. The comment the second
+# job finds here is the one the action itself wrote in the first, so the two agree on what "this run" looks like.
+journey_comment_of_the_same_run_is_left_alone() {
+  local this_run later_attempt written
+  this_run="$(jq -c '. + {run_id: "4242", run_attempt: "3"}' <<<"$PULL_REQUEST")"
+  later_attempt="$(jq -c '. + {run_id: "4242", run_attempt: "4"}' <<<"$PULL_REQUEST")"
+
+  new_journey same-run-first-job-fails-its-gate
+  put_bundle warning "$J/ws/.assay/evidence/w.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$this_run" || return 0
+  expect_action failure
+  expect_run "Post or update PR comment"
+  written="$(jq -c '{"find-comment": {outputs: {"comment-id": "999",
+    "comment-body": (.steps[] | select(.name == "Post or update PR comment") | .with.body)}}}' "$R")"
+  check "$JOURNEY: the comment it wrote reports the failed gate (control)" grep -Fq "Gate failed" <<<"$written"
+
+  new_journey same-run-clean-job-leaves-the-comment
+  put_bundle clean "$J/ws/.assay/evidence/c.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$this_run" "$written" || return 0
+  expect_action success
+  expect_run find-comment
+  expect_no_run "Post or update PR comment"
+
+  # A job of the same run that has something to report still writes, as it did before.
+  new_journey same-run-job-with-a-warning-writes
+  put_bundle warning "$J/ws/.assay/evidence/w.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "error"}' <<<"$REVIEW")" "$this_run" "$written" || return 0
+  expect_action success
+  expect_run "Post or update PR comment"
+
+  # A later attempt of the same run is a later run: its clean job brings the comment up to date.
+  new_journey later-attempt-clean-job-updates-the-comment
+  put_bundle clean "$J/ws/.assay/evidence/c.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$later_attempt" "$written" || return 0
+  expect_action success
+  expect_run "Post or update PR comment"
+  check "$JOURNEY: the step updates the comment the earlier attempt left" test \
+    "$(step_field "Post or update PR comment" '.with["comment-id"]')" = "999"
+  if grep -Fq "Gate failed" <<<"$(step_field "Post or update PR comment" .with.body)"; then
+    fail "$JOURNEY: the comment of an attempt that passed reports a failed gate"
+  else
+    pass "$JOURNEY: the comment of an attempt that passed reports no failed gate"
+  fi
 }
 
 # Where the comment does not belong.
@@ -1054,6 +1119,7 @@ JOURNEYS=(
   journey_gate_failure_posts_comment
   journey_gate_failure_at_info_posts_comment
   journey_existing_comment_is_updated
+  journey_comment_of_the_same_run_is_left_alone
   journey_comment_controls
 )
 
@@ -1226,6 +1292,61 @@ fi
   # continue-on-error on the gate: the job is green on findings at fail_on.
   mutation review-step-continue-on-error 'step.("process")["continue-on-error"] = true' \
     journey_gate_failure_posts_comment "the action ends in failure"
+  # A gate that failed at fail_on: info has no error and no warning: without the gate itself as a reason, no comment.
+  mutation no-comment-for-a-gate-failure-at-info \
+    'c = step.("Post or update PR comment"); c["if"] = swap.(c["if"], %Q{steps.process.outputs.findings_warn != \x270\x27 || steps.process.outputs.gate_failed == \x27true\x27}, %Q{steps.process.outputs.findings_warn != \x270\x27})' \
+    journey_gate_failure_at_info_posts_comment "gate-failure-at-info-posts-comment: the step 'Post or update PR comment' runs"
+  mutation comment-does-not-say-what-the-gate-failed-on \
+    'c = step.("Post or update PR comment"); c["with"]["body"] = c["with"]["body"].lines.reject { |line| line.include?("Gate failed") }.join' \
+    journey_gate_failure_at_info_posts_comment "the comment says the job failed on fail_on: info"
+  # A rerun keeps the run id: a link without the attempt does not say which attempt wrote the comment.
+  mutation comment-links-the-run-without-the-attempt \
+    'c = step.("Post or update PR comment"); c["with"]["body"] = swap.(c["with"]["body"], "/attempts/${{ github.run_attempt }}", "")' \
+    journey_gate_failure_posts_comment "the comment links the attempt of the run that wrote it"
+
+  # --- a comment an earlier run left ---
+  # It is left as it is by a run that has nothing to report: the pull request keeps the older run's result.
+  mutation earlier-comment-is-not-updated \
+    'c = step.("Post or update PR comment"); c["if"] = swap.(c["if"], %Q{steps.find-comment.outputs.comment-id != \x27\x27}, "false")' \
+    journey_existing_comment_is_updated "comment-is-updated-after-recovery: the step 'Post or update PR comment' runs"
+  # The other way round: a comment on every run, also a clean one on a pull request that has none.
+  mutation comment-is-always-written \
+    'c = step.("Post or update PR comment"); c["if"] = swap.(c["if"], %Q{(steps.find-comment.outputs.comment-id != \x27\x27 && }, "(true || ")' \
+    journey_comment_controls "no-comment-without-findings: the step 'Post or update PR comment' does not run"
+  # A job with nothing to report overwrites the comment another job of the same run wrote.
+  mutation clean-job-overwrites-the-comment-of-its-own-run \
+    'c = step.("Post or update PR comment"); c["if"] = swap.(c["if"], %Q{ && !contains(steps.find-comment.outputs.comment-body, format(\x27/actions/runs/{0}/attempts/{1})\x27, github.run_id, github.run_attempt))}, "")' \
+    journey_comment_of_the_same_run_is_left_alone "same-run-clean-job-leaves-the-comment: the step 'Post or update PR comment' does not run"
+  # The link in the comment and the link the condition looks for drift apart: every comment reads as an earlier run's.
+  mutation comment-link-and-condition-disagree \
+    'c = step.("Post or update PR comment"); c["with"]["body"] = swap.(c["with"]["body"], "/attempts/${{ github.run_attempt }})", "/attempt/${{ github.run_attempt }})")' \
+    journey_comment_of_the_same_run_is_left_alone "same-run-clean-job-leaves-the-comment: the step 'Post or update PR comment' does not run"
+
+  # --- what the run says is true of this run ---
+  # The copy an earlier use staged in the workspace stays, and the pattern of this run finds it.
+  mutation earlier-workspace-copy-is-kept \
+    's = step.("sandbox-governance"); s["run"] = s["run"].lines.reject { |line| line.include?("unstage-sandbox") }.join' \
+    journey_earlier_workspace_copy_is_not_this_runs "the evidence index is empty"
+  # A discovery that did not say what it found is read as one that found nothing.
+  mutation unfinished-discovery-reads-as-no-bundle \
+    's = step.("Write Job Summary"); s["env"]["FOUND"] = %Q{${{ steps.discover.outputs.found || \x27false\x27 }}}' \
+    journey_discovery_that_did_not_finish "sandbox-fails-and-discovery-does-not-finish: the job summary says the discovery did not finish"
+  # The sandbox step says again what the steps after it will do with the bundle, which it cannot know.
+  mutation sandbox-step-promises-a-review \
+    's = step.("sandbox-governance"); s["run"] = swap.(s["run"], "The sandbox wrote an evidence bundle.", "The sandbox wrote an evidence bundle, which this run reviews.")' \
+    journey_discovery_that_did_not_finish "the only thing the job summary says about a review is that there was none"
+  # A failed upload to code scanning takes the reports artifact with it again.
+  mutation reports-artifact-needs-the-sarif-upload \
+    'a = step.("Upload reports artifact"); a["if"] = swap.(a["if"], %Q{ || steps.upload-sarif.outcome == \x27failure\x27}, "")' \
+    journey_reports_artifact_after_a_failed_upload "sandbox-fails-and-sarif-upload-fails: the step 'Upload reports artifact' runs"
+
+  # --- one gate, and it is fail_on ---
+  mutation review-does-not-gate \
+    's = step.("process"); s["run"] = swap.(s["run"], %q{--format json --fail-on "$FAIL_ON"}, %q{--format json --fail-on none})' \
+    journey_one_gate_decides "one-gate-decides-at-error: the action ends in failure"
+  mutation review-gates-at-error-whatever-fail-on-says \
+    's = step.("process"); s["run"] = swap.(s["run"], %q{--format json --fail-on "$FAIL_ON"}, %q{--format json --fail-on error})' \
+    journey_one_gate_decides "one-gate-decides-at-none: the action ends in success"
 }
 
 if [[ "$failed" -gt 0 ]]; then

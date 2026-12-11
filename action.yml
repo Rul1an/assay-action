@@ -457,8 +457,10 @@ runs:
         set -euo pipefail
         TMP="${RUNNER_TEMP:-/tmp}"
         BUNDLE="$TMP/assay-coding-agent.tar.gz"
-        # A bundle an earlier use of the action left at this path is not this run's evidence.
+        # A bundle an earlier use of the action left at this path is not this run's evidence. Nor
+        # is the copy that use staged in the workspace, where a `bundles` pattern can match it.
         rm -f "$BUNDLE"
+        WORKSPACE="${GITHUB_WORKSPACE}" bash "$GITHUB_ACTION_PATH/scripts/build_evidence_index.sh" unstage-sandbox
         echo "Running coding agent under assay sandbox (observe + record)"
         # This step records how the sandbox ended and does not fail on it. Failing here would
         # skip the review: the bundle goes through the same discover, verify and lint steps as
@@ -473,8 +475,9 @@ runs:
         SANDBOX_EXIT=$?
         set -e
 
-        # One line, made of this text and the exit code only. A sandbox that wrote no bundle has
-        # failed whatever it exited with: there is nothing to review.
+        # One line, made of this text and the exit code only, and of what this step knows: whether
+        # a bundle was written, not what the steps after this one do with it. A sandbox that wrote
+        # no bundle has failed whatever it exited with: there is no sandbox evidence to review.
         if [ ! -f "$BUNDLE" ]; then
           RESULT=failed
           FAILURE="assay sandbox exited $SANDBOX_EXIT and wrote no evidence bundle. There is no sandbox evidence to review."
@@ -485,7 +488,7 @@ runs:
             # The step cannot tell the two apart, so it says both.
             FAILURE="$FAILURE Exit 4 is what assay sandbox --dry-run returns when it allowed and logged an unauthorized action; a command that itself exits 4 looks the same."
           fi
-          FAILURE="$FAILURE The sandbox evidence bundle was written and goes through this run's review."
+          FAILURE="$FAILURE The sandbox wrote an evidence bundle."
         else
           RESULT=passed
           FAILURE=""
@@ -846,6 +849,7 @@ runs:
         SANDBOX_COMMAND_SET: ${{ inputs.sandbox-command != '' }}
         SANDBOX_RESULT: ${{ steps.sandbox-governance.outputs.sandbox_result }}
         SANDBOX_FAILURE: ${{ steps.sandbox-governance.outputs.sandbox_failure }}
+        DISCOVER_OUTCOME: ${{ steps.discover.outcome }}
       run: |
         {
           echo "## Assay Evidence Report"
@@ -860,13 +864,25 @@ runs:
             echo ""
           fi
 
-          if [ "$FOUND" != "true" ] && [ "$SANDBOX_FAILED" = "true" ]; then
+          if [ "$FOUND" != "true" ] && [ "$FOUND" != "false" ]; then
+            # The discover step says found=true or found=false when it finishes. With neither it
+            # did not finish, and what it would have found is not known. That is not "no bundle":
+            # a sandbox bundle may well be there.
+            echo "### Evidence Discovery Did Not Finish"
+            echo ""
+            if [ "${DISCOVER_OUTCOME:-}" = "failure" ]; then
+              echo "The step that looks for evidence bundles failed before it said what it found. Its log has the reason."
+            else
+              echo "The step that looks for evidence bundles did not run, because a step before it failed."
+            fi
+            echo "This run reviewed nothing. That is not a clean result."
+          elif [ "$FOUND" = "false" ] && [ "$SANDBOX_FAILED" = "true" ]; then
             # Not the setup hint below: this workflow does produce evidence, and this run has none.
             echo "### No Evidence To Review"
             echo ""
             echo "The sandbox command left no evidence bundle and no other bundle was found."
             echo "This run reviewed nothing. That is not a clean result."
-          elif [ "$FOUND" != "true" ]; then
+          elif [ "$FOUND" = "false" ]; then
             echo "### No Evidence Bundles Found"
             echo ""
             echo "To generate evidence bundles, use the released Assay CLI sandbox recipe:"
@@ -957,9 +973,19 @@ runs:
 
     - name: Post or update PR comment
       # With the step above: also after a review step that failed on its gate. Written when there
-      # is a finding to report, or a failed sandbox command: its bundle can be free of findings,
-      # and the pull request is red all the same.
-      if: github.event_name == 'pull_request' && inputs.comment_diff == 'true' && steps.discover.outputs.found == 'true' && (success() || steps.process.outputs.gate_failed == 'true') && (steps.process.outputs.findings_error != '0' || steps.process.outputs.findings_warn != '0' || steps.sandbox-governance.outputs.sandbox_result == 'failed')
+      # is something to report: an error or a warning, a failed gate (at fail_on: info that is
+      # neither), or a failed sandbox command, whose bundle can be free of findings. And without
+      # anything to report when an earlier run left a comment: it would keep showing that run's
+      # result on a pull request that has moved on. "Earlier" is read from the link the comment
+      # carries (see the body below). A comment this attempt of this run wrote comes from another
+      # job that uses the action, and may be the report of a failure: a job with nothing to
+      # report leaves it alone.
+      if: |
+        github.event_name == 'pull_request' && inputs.comment_diff == 'true' && steps.discover.outputs.found == 'true' && (success() || steps.process.outputs.gate_failed == 'true') &&
+        (
+          (steps.find-comment.outputs.comment-id != '' && !contains(steps.find-comment.outputs.comment-body, format('/actions/runs/{0}/attempts/{1})', github.run_id, github.run_attempt))) ||
+          steps.process.outputs.findings_error != '0' || steps.process.outputs.findings_warn != '0' || steps.process.outputs.gate_failed == 'true' || steps.sandbox-governance.outputs.sandbox_result == 'failed'
+        )
       uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       continue-on-error: true
       with:
@@ -976,9 +1002,11 @@ runs:
           | Errors | ${{ steps.process.outputs.findings_error }} |
           | Warnings | ${{ steps.process.outputs.findings_warn }} |
 
+          ${{ steps.process.outputs.gate_failed == 'true' && format('**Gate failed:** findings at or above `fail_on: {0}` (errors: {1}, warnings: {2}, info: {3}).', inputs.fail_on, steps.process.outputs.findings_error, steps.process.outputs.findings_warn, steps.process.outputs.findings_info || 'unavailable') || '' }}
+
           ${{ steps.sandbox-governance.outputs.sandbox_result == 'failed' && format('**Sandbox command failed:** {0}', steps.sandbox-governance.outputs.sandbox_failure) || '' }}
 
-          View details in the [Security tab](${{ github.server_url }}/${{ github.repository }}/security/code-scanning) or [Job Summary](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          View details in the [Security tab](${{ github.server_url }}/${{ github.repository }}/security/code-scanning) or [Job Summary](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}).
 
     # =========================================================================
     # E5: Baseline & Artifacts
@@ -1347,8 +1375,9 @@ runs:
 
     - name: Upload reports artifact
       # After the pack step so the artifact holds the pack SARIF and its logs. It still uploads
-      # when the pack step itself fails, as it did when it ran before that step.
-      if: steps.discover.outputs.found == 'true' && (success() || steps.pack-lint.outcome == 'failure' || steps.process.outputs.gate_failed == 'true')
+      # when the pack step itself fails, as it did when it ran before that step. And when an
+      # upload to code scanning fails: the artifact is then the only place the reports are.
+      if: steps.discover.outputs.found == 'true' && (success() || steps.pack-lint.outcome == 'failure' || steps.process.outputs.gate_failed == 'true' || steps.upload-sarif.outcome == 'failure' || steps.upload-pack-sarif.outcome == 'failure')
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       continue-on-error: true
       with:

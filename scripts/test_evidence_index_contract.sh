@@ -1147,6 +1147,32 @@ p.write_text(text.replace(old, "if false; then", 1))
 PY
 }
 
+mut_staged_path_always_sandbox() {
+  python3 - "$INDEX_SH" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+old = 'if [[ -n "$staged" && "$rel" == "$staged" ]]; then'
+if old not in text:
+    raise SystemExit("sandbox source rule not found")
+p.write_text(text.replace(old, 'if [[ "$rel" == "$SANDBOX_REL" ]]; then', 1))
+PY
+}
+
+mut_unstage_keeps_copy() {
+  python3 - "$INDEX_SH" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text()
+old = '  rm -f "${WORKSPACE}/${SANDBOX_REL}"\n'
+if old not in text:
+    raise SystemExit("unstage rule not found")
+p.write_text(text.replace(old, "  :\n", 1))
+PY
+}
+
 mut_unknown_mode() {
   python3 - "$INDEX_SH" <<'PY'
 from pathlib import Path
@@ -1397,6 +1423,8 @@ run_mutations() {
 
   mutate_expect_fail "restore-head-100" mut_head_100
   mutate_expect_fail "omit-sandbox" mut_omit_sandbox
+  mutate_expect_fail "staged-path-always-sandbox" mut_staged_path_always_sandbox
+  mutate_expect_fail "unstage-keeps-copy" mut_unstage_keeps_copy
   mutate_expect_fail "unknown-mode-accepted" mut_unknown_mode
   mutate_expect_fail "empty-mode-defaults-optional" mut_empty_mode_defaults_optional
   mutate_expect_fail "manufacture-absent" mut_manufacture_absent

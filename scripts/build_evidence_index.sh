@@ -184,7 +184,9 @@ cmd_index() {
       [[ -z "$rel" ]] && continue
       local digest source
       digest="$(file_sha256 "${WORKSPACE}/${rel}")"
-      if [[ "$rel" == "$SANDBOX_REL" ]]; then
+      # The copy this run staged, and no other file: a bundle that a pattern found at the staged
+      # path was left there by an earlier use, and is not this run's sandbox evidence.
+      if [[ -n "$staged" && "$rel" == "$staged" ]]; then
         source="sandbox_command"
       else
         source="discovered"
@@ -216,6 +218,13 @@ cmd_index() {
   emit "found=true"
   emit "evidence_state=discovered"
   emit "verified=false"
+}
+
+# The staged copy belongs to the run that staged it. A run that is about to produce a sandbox
+# bundle of its own removes what an earlier use of the action left there, so that a `bundles`
+# pattern cannot pick it up as evidence of this run.
+cmd_unstage_sandbox() {
+  rm -f "${WORKSPACE}/${SANDBOX_REL}"
 }
 
 cmd_assert() {
@@ -338,11 +347,12 @@ cmd_finalize() {
 
 case "${1:-}" in
   index) cmd_index ;;
+  unstage-sandbox) cmd_unstage_sandbox ;;
   assert) cmd_assert ;;
   seal) cmd_seal ;;
   sealed-ok) cmd_sealed_ok ;;
   finalize) cmd_finalize ;;
   *)
-    die_config "usage: build_evidence_index.sh index|assert|seal|sealed-ok|finalize"
+    die_config "usage: build_evidence_index.sh index|unstage-sandbox|assert|seal|sealed-ok|finalize"
     ;;
 esac
