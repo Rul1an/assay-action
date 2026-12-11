@@ -20,7 +20,9 @@
 #
 # What it refuses: a construct it does not model stops the simulation with exit 2 (an unknown
 # step key, another shell, an unknown function or operator, an input or step id the document does
-# not declare), so something this file cannot read is never read as a pass.
+# not declare, an expression inside `run:`, `env:` on a `uses:` step), so something this file
+# cannot read is never read as a pass. An expression is checked whole before it is evaluated:
+# the side of `||` or `&&` that a runner skips has to be readable too.
 #
 # The hosted runner is the authority. The journey jobs in .github/workflows/action-sanity.yml run
 # scenarios like these on one. This file exists so that every scenario, and every mutation of
@@ -40,6 +42,7 @@ class Unmodelled < StandardError; end
 module Expression
   Token = Struct.new(:type, :value)
   STATUS_FUNCTIONS = %w[success failure always cancelled].freeze
+  MODELLED_FUNCTIONS = (STATUS_FUNCTIONS + %w[format contains]).freeze
   OPERATORS = /\A(\|\||&&|==|!=|<=|>=|[!(),.\[\]<>])/
   JSON_NUMBER = /\A-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?\z/
 
@@ -196,6 +199,41 @@ module Expression
     end
   end
 
+  # Everything an expression names has to be something this file can read, on both sides of ||
+  # and &&. evaluate() stops at the side that decides, as a runner does; without this walk a
+  # journey could pass on an expression whose other side this file cannot read.
+  def validate(node, scope)
+    case node[0]
+    when :literal then nil
+    when :context
+      raise Unmodelled, "context #{node[1]}" unless scope.fetch("contexts").key?(node[1])
+    when :property
+      check_declared(node, scope)
+      validate(node[1], scope)
+    when :not then validate(node[1], scope)
+    when :and, :or, :eq, :ne
+      validate(node[1], scope)
+      validate(node[2], scope)
+    when :call
+      raise Unmodelled, "function #{node[1]}()" unless MODELLED_FUNCTIONS.include?(node[1].downcase)
+
+      node[2].each { |argument| validate(argument, scope) }
+    else raise Unmodelled, "node #{node[0]}"
+    end
+  end
+
+  # Stricter than a runner, which reads an undeclared input or an unknown step as null: here a
+  # misspelt name stops the run instead of quietly evaluating to nothing.
+  def check_declared(node, scope)
+    base, name = node[1], node[2]
+    if base == [:context, "inputs"] && !scope.fetch("inputs").include?(name)
+      raise Unmodelled, "inputs.#{name} is not an input the action declares"
+    end
+    return unless base == [:context, "steps"] && !scope.fetch("step_ids").include?(name)
+
+    raise Unmodelled, "steps.#{name} names no step of the action"
+  end
+
   # scope: "contexts" (name => value), "status" (result of the action so far), "inputs" and
   # "step_ids" (what the document declares).
   def evaluate(node, scope)
@@ -219,17 +257,9 @@ module Expression
   end
 
   def property(node, scope)
-    base, name = node[1], node[2]
-    # Stricter than a runner, which reads an undeclared input or an unknown step as null: here a
-    # misspelt name stops the run instead of quietly evaluating to nothing.
-    if base == [:context, "inputs"] && !scope.fetch("inputs").include?(name)
-      raise Unmodelled, "inputs.#{name} is not an input the action declares"
-    end
-    if base == [:context, "steps"] && !scope.fetch("step_ids").include?(name)
-      raise Unmodelled, "steps.#{name} names no step of the action"
-    end
-    value = evaluate(base, scope)
-    value.is_a?(Hash) ? value[name] : nil
+    check_declared(node, scope)
+    value = evaluate(node[1], scope)
+    value.is_a?(Hash) ? value[node[2]] : nil
   end
 
   def call(name, arguments, scope)
@@ -248,6 +278,13 @@ module Expression
 
         render(arguments[position])
       end
+    when "contains"
+      # For text: is the second argument a part of the first, without regard to case. A runner
+      # also searches arrays; this file does not.
+      raise Unmodelled, "contains() takes two arguments" unless arguments.length == 2
+      raise Unmodelled, "contains() on an array or object" if arguments.any? { |value| value.is_a?(Array) || value.is_a?(Hash) }
+
+      render(arguments[0]).downcase.include?(render(arguments[1]).downcase)
     else raise Unmodelled, "function #{name}()"
     end
   end
@@ -301,6 +338,7 @@ module Expression
     raise Unmodelled, "an if: that mixes text and ${{ }}: #{text}" if text.include?("${{")
 
     node = parse(text)
+    validate(node, scope)
     node = [:and, [:call, "success", []], node] unless status_function?(node)
     truthy?(evaluate(node, scope))
   end
@@ -324,7 +362,9 @@ module Expression
         end
         stop += 1
       end
-      out << render(evaluate(parse(text[start + 3...stop]), scope))
+      node = parse(text[start + 3...stop])
+      validate(node, scope)
+      out << render(evaluate(node, scope))
       index = stop + 2
     end
     out << text[index..]
@@ -374,15 +414,22 @@ module CompositeActionSim
   end
 
   def run_script(script, env, workspace, log)
+    # In a process group of its own, so that a step that runs out of time is stopped together with
+    # what it started.
     pid = Process.spawn(env, find_bash(env.fetch("PATH").split(":")), "--noprofile", "--norc", "-e", "-o", "pipefail", script,
-                        chdir: workspace, unsetenv_others: true, in: File::NULL, out: log, err: %i[child out])
+                        pgroup: true, chdir: workspace, unsetenv_others: true, in: File::NULL, out: log, err: %i[child out])
     deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + STEP_TIMEOUT_SECONDS
     loop do
       _, status = Process.wait2(pid, Process::WNOHANG)
       return status.success? ? "success" : "failure" if status
 
       if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        Process.kill("KILL", pid)
+        [-pid, pid].each do |target|
+          Process.kill("KILL", target)
+        rescue Errno::ESRCH, Errno::EPERM
+          # Already gone, or a group that holds nothing but a process that has exited.
+          nil
+        end
         Process.wait(pid)
         raise Unmodelled, "a step ran longer than #{STEP_TIMEOUT_SECONDS}s"
       end
@@ -423,7 +470,7 @@ module CompositeActionSim
 
     github = deep_merge({
       "event_name" => "push", "repository" => "example/consumer", "ref" => "refs/heads/feature",
-      "sha" => "0" * 40, "run_id" => "1", "server_url" => "https://github.example", "workflow" => "ci",
+      "sha" => "0" * 40, "run_id" => "1", "run_attempt" => "1", "server_url" => "https://github.example", "workflow" => "ci",
       "job" => "review", "base_ref" => "", "workspace" => workspace, "action_path" => action_dir,
       "event" => { "repository" => { "default_branch" => "main" } }
     }, scenario.fetch("github", {}))
@@ -437,6 +484,10 @@ module CompositeActionSim
       raise Unmodelled, "step #{index} has keys this file does not model: #{unknown.join(", ")}" unless unknown.empty?
       raise Unmodelled, "step #{index} has neither run: nor uses:" unless step.key?("run") ^ step.key?("uses")
       raise Unmodelled, "step #{index}: continue-on-error is not a literal" unless [nil, true, false].include?(step["continue-on-error"])
+      # A runner fills in ${{ }} inside a script before it runs it, and passes env: to an action.
+      # This file does neither, so it does not run a document that asks for it.
+      raise Unmodelled, "step #{index}: an expression inside run:" if step["run"].to_s.include?("${{")
+      raise Unmodelled, "step #{index}: env: on a uses: step" if step.key?("uses") && step.key?("env")
 
       label = step["id"] || step["name"] || "step-#{index}"
       scope = {
