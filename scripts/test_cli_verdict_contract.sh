@@ -314,13 +314,13 @@ fi
 
 # The sandbox command is reviewed like any other evidence, and its own failure is stated. The review of the bundle
 # can be clean while the command failed: that summary is not a pass, and it says why.
-job_summary_sandbox() { # <found> <sandbox command set> <sandbox result> <sandbox failure text>; prints the summary
+job_summary_sandbox() { # <found> <sandbox command set> <sandbox result> <sandbox failure text> [discover outcome]; prints the summary
   local out="$WORK/job-summary-$RANDOM.md"
   : > "$out"
   env -i PATH="/usr/bin:/bin" GITHUB_STEP_SUMMARY="$out" GITHUB_ACTION_PATH="$REPO_ROOT" FOUND="$1" COUNT=1 \
     PROCESS_OUTCOME=success VERIFIED=true VERIFIED_COUNT=1 FAILED_COUNT=0 ERRORS=0 WARNS=0 \
     SARIF_UPLOADED="" SARIF_ENABLED=false NEW_FINDINGS="" BASELINE_FOUND="" \
-    SANDBOX_COMMAND_SET="$2" SANDBOX_RESULT="$3" SANDBOX_FAILURE="$4" bash "$WORK/job-summary.sh"
+    SANDBOX_COMMAND_SET="$2" SANDBOX_RESULT="$3" SANDBOX_FAILURE="$4" DISCOVER_OUTCOME="${5:-success}" bash "$WORK/job-summary.sh"
   cat "$out"
 }
 summary_sandbox_ok=$(job_summary_sandbox true true passed "")
@@ -363,6 +363,32 @@ if grep -q '^### No Evidence Bundles Found$' <<<"$summary_no_sandbox" && grep -q
   pass "job summary: without a sandbox command an empty discovery still gets the setup hint (control)"
 else
   fail "job summary: an empty discovery without a sandbox command lost its setup hint"
+fi
+# The discover step says found=true or found=false when it finishes. With neither, it did not finish, and what it
+# would have found is not known: the summary says that, and does not say that no bundle was there.
+summary_unfinished=$(job_summary_sandbox "" true failed "assay sandbox exited 3. The sandbox wrote an evidence bundle." failure)
+if grep -q '^### Evidence Discovery Did Not Finish$' <<<"$summary_unfinished" \
+  && grep -Fq '**Sandbox command failed:** assay sandbox exited 3. The sandbox wrote an evidence bundle.' <<<"$summary_unfinished" \
+  && ! grep -q 'No Evidence To Review\|no evidence bundle\|To generate evidence bundles\|Passed' <<<"$summary_unfinished"; then
+  pass "job summary: a discovery that failed after a failed sandbox command is not reported as a missing bundle"
+else
+  fail "job summary: a discovery that failed after a failed sandbox command reads as a sandbox that wrote no bundle"
+fi
+summary_unfinished_plain=$(job_summary_sandbox "" false "" "" failure)
+if grep -q '^### Evidence Discovery Did Not Finish$' <<<"$summary_unfinished_plain" \
+  && grep -q 'failed before it said what it found' <<<"$summary_unfinished_plain" \
+  && ! grep -q 'No Evidence Bundles Found\|To generate evidence bundles\|Passed' <<<"$summary_unfinished_plain"; then
+  pass "job summary: a discovery that failed is not reported as a repository without evidence"
+else
+  fail "job summary: a discovery that failed reads as a repository that has not set up evidence yet"
+fi
+summary_not_run=$(job_summary_sandbox "" false "" "" skipped)
+if grep -q '^### Evidence Discovery Did Not Finish$' <<<"$summary_not_run" \
+  && grep -q 'did not run, because a step before it failed' <<<"$summary_not_run" \
+  && ! grep -q 'No Evidence Bundles Found\|To generate evidence bundles\|Passed' <<<"$summary_not_run"; then
+  pass "job summary: a discovery that never ran is not reported as a repository without evidence"
+else
+  fail "job summary: a discovery that never ran reads as a repository that has not set up evidence yet"
 fi
 
 # The Job Summary shows the pack outputs. With no score from the CLI it must not print one.

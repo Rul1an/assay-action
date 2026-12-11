@@ -11,6 +11,11 @@ set -euo pipefail
 #      as the stated reason. A sandbox that wrote no bundle is never a clean result.
 #   2. The review step fails on `fail_on`. The pull request still gets its comment.
 #
+# And what a red run says must be true of that run: a bundle an earlier use of the action left behind is
+# not this run's evidence, a discovery that did not finish is not "no bundle", a comment an earlier run
+# left is brought up to date, and a code scanning upload that fails does not take the reports artifact
+# with it.
+#
 # The other contracts run one step's script at a time with a hand-written environment, so they
 # cannot see a step that was skipped. A journey is run by scripts/composite_action_sim.rb, which
 # reads action.yml as a document and decides, as a runner does, which steps run. Nothing here
@@ -190,9 +195,6 @@ cli_variant() { # <name> <bash lines run before the pass-through; $REAL is the C
   cli_variant no-bundle 'if [ "${1:-}" = "sandbox" ]; then echo "NOTE: --bundle not written: nothing was executed" >&2; exit 2; fi'
   # The same without a failing exit code: a bundle that is missing although the sandbox said it passed.
   cli_variant no-bundle-exit0 'if [ "${1:-}" = "sandbox" ]; then exit 0; fi'
-  # A lint call that does not say which threshold applies gates on the CLI default. Here that default fires.
-  cli_variant default-gate 'if [ "${1:-} ${2:-}" = "evidence lint" ] && [[ " $* " != *" --fail-on "* ]]; then
-  echo "error-level finding at the default threshold" >&2; exit 1; fi'
 }
 
 # The sandbox ran, and what it left at the bundle path is replaced: by a bundle without findings, or by a file that
@@ -215,21 +217,75 @@ fi'
 cli_variant clean-bundle "${REPLACE_BUNDLE/WRITE_BUNDLE/$CLEAN_BUNDLE}"
 cli_variant unverifiable-bundle "${REPLACE_BUNDLE/WRITE_BUNDLE/$NOT_A_BUNDLE}"
 
-put_bundle() { # <warning|clean|unverifiable> <destination>
+# Two journeys need a finding the fixtures of a released CLI do not have: an error-level one, and one at info level
+# with no warning beside it. With the stand-in they are a bundle with that finding. With a released CLI the finding
+# is added to what its lint reports, with the exit code the CLI documents for a finding at the threshold (1), and
+# at the CLI's default threshold (error) when the call names none. An error-level finding cannot come from a bundle
+# at all there: the CLI's own lint rules are warning and info level, and the one error-level rule of its default
+# pack asks for at least one event, which a bundle needs to verify.
+# shellcheck disable=SC2016 # Script text for the variants.
+ADDED_FINDING='if [ "${1:-} ${2:-}" = "evidence lint" ]; then
+  fail_on=error; format=text; previous=""
+  for argument in "$@"; do
+    [ "$previous" = "--fail-on" ] && fail_on=$argument
+    [ "$previous" = "--format" ] && format=$argument
+    previous=$argument
+  done
+  out=$("$REAL" "$@"); code=$?
+  if [ "$code" -gt 1 ]; then printf "%s\n" "$out"; exit "$code"; fi
+  if [ "$format" = "json" ]; then
+    printf "%s\n" "$out" | jq -c ".summary.COUNT += 1 | .findings += [{rule_id: \"VARIANT-1\", severity: \"SEVERITY\", message: \"a finding this variant adds\"}]" || exit 70
+  else
+    printf "%s\n" "$out"
+  fi
+  case " TRIPS " in *" $fail_on "*) exit 1 ;; esac
+  exit "$code"
+fi'
+added_finding() { # <count in the summary: errors|infos> <severity, as the CLI spells it> <thresholds it trips>
+  local text=$ADDED_FINDING
+  text=${text/COUNT/$1}
+  text=${text/SEVERITY/$2}
+  text=${text/TRIPS/$3}
+  printf '%s' "$text"
+}
+# shellcheck disable=SC2016 # Script text for the variant.
+case "$CLI_KIND" in
+  released)
+    cli_variant error-finding "$(added_finding errors Error "error warn info")"
+    cli_variant info-finding "$(added_finding infos Info "info")"
+    ;;
+  *)
+    ERROR_BUNDLE='printf "error STANDIN-E1\n" > "$bundle"'
+    cli_variant error-finding "${REPLACE_BUNDLE/WRITE_BUNDLE/$ERROR_BUNDLE}"
+    ;;
+esac
+
+put_bundle() { # <warning|info|clean|unverifiable> <destination>
   mkdir -p "$(dirname "$2")"
   case "$CLI_KIND:$1" in
     *:unverifiable) printf 'not a bundle\n' > "$2" ;;
     released:warning) cp "$FIXTURES/warning.tar.gz" "$2" ;;
     released:clean) cp "$FIXTURES/clean.tar.gz" "$2" ;;
     stand-in:warning) printf 'warning STANDIN-W1\n' > "$2" ;;
+    stand-in:info) printf 'info STANDIN-I1\n' > "$2" ;;
     stand-in:clean) : > "$2" ;;
     *) echo "FAIL: no bundle of kind $1" >&2; exit 2 ;;
   esac
 }
 
-# The oracle for finding counts: the CLI's own summary, as "<errors> <warnings>".
-lint_counts() { # <bundle>
-  cli evidence lint --format json --fail-on none "$1" 2>/dev/null | jq -er '"\(.summary.errors) \(.summary.warnings)"'
+# The oracle for finding counts: the CLI's own summary, as "<errors> <warnings>". The CLI is the one under test,
+# or the variant of it that the journey ran.
+lint_counts() { # <bundle> [cli dir]
+  local dir=${2:-$CLI_DIR}
+  env -i HOME="$WORK/home" PATH="$dir:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$dir/assay" \
+    evidence lint --format json --fail-on none "$1" 2>/dev/null | jq -er '"\(.summary.errors) \(.summary.warnings)"'
+}
+
+# The same for info findings, as one number.
+lint_infos() { # <bundle> [cli dir]
+  local dir=${2:-$CLI_DIR}
+  env -i HOME="$WORK/home" PATH="$dir:/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" "$dir/assay" \
+    evidence lint --format json --fail-on none "$1" 2>/dev/null | jq -er '.summary.infos | numbers'
 }
 
 # The oracle for the sandbox: what the CLI variant does with the command, as "<exit code> <bundle written: yes|no>".
@@ -256,13 +312,15 @@ new_journey() { # <name>: a fresh workspace; sets JOURNEY and J
 }
 
 # Runs the action document on the journey's workspace. Sets R to the report. Returns 1 when there is no report.
-simulate() { # <cli dir> <inputs as JSON> [github context as JSON]
+# A `uses:` step is not executed; the fourth argument names the result of one, as {"<step>": {"outcome": ...,
+# "outputs": {...}}}, where a journey needs another than success without outputs.
+simulate() { # <cli dir> <inputs as JSON> [github context as JSON] [results of uses: steps as JSON]
   jq -n --arg ws "$J/ws" --arg tmp "$J/tmp" --arg home "$J/home" --arg action_dir "$REPO_ROOT" --arg cli "$1" \
-    --arg version "v$CLI_VERSION" --argjson inputs "$2" --argjson github "${3:-"{}"}" '{
+    --arg version "v$CLI_VERSION" --argjson inputs "$2" --argjson github "${3:-"{}"}" --argjson uses "${4:-"{}"}" '{
       workspace: $ws, temp: $tmp, home: $home, action_dir: $action_dir,
       path: [$cli, "/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"],
       inputs: ({version: $version, sarif: "true", comment_diff: "true"} + $inputs),
-      github: $github
+      github: $github, uses: $uses
     }' > "$J/scenario.json"
   R="$J/out/report.json"
   if ! ruby "$SIM" "$ACTION" "$J/scenario.json" "$J/out" > "$J/sim.log" 2>&1 || [[ ! -f "$R" ]]; then
@@ -382,6 +440,79 @@ reader_check "if: false never runs" success '!cond.(false)'
 reader_check "a function it does not model stops the reader" success 'refused.("hashFiles(\x27x\x27) == \x27\x27")'
 reader_check "an input the action does not declare stops the reader" success 'refused.("inputs.typo == \x27\x27")'
 reader_check "a step id the action does not have stops the reader" success 'refused.("steps.typo.outcome == \x27failure\x27")'
+# A runner does not evaluate the right side of `true || x` or of `false && x`. The reader still has to be able to
+# read it: a journey that passes must not depend on which side happened to be skipped.
+reader_check "a function it does not model stops the reader also on the side a runner would skip" success \
+  'refused.("success() || hashFiles(\x27x\x27)") && refused.("inputs.a != \x27\x27 && hashFiles(\x27x\x27)")'
+reader_check "and so do an undeclared input and an unknown step id there" success \
+  'refused.("always() || inputs.typo == \x27\x27") && refused.("always() || steps.typo.outcome == \x27failure\x27")'
+reader_check "a condition it can read still stops at the side that decides (control)" success \
+  'cond.("always() || steps.s.outputs.zero == \x271\x27") && !cond.("inputs.a != \x27\x27 && steps.s.outcome == \x27failure\x27")'
+
+# The reader given a whole document of its own. Prints the reader's exit code: 0 when it read the document to the
+# end, 2 when it stopped. With a time limit, a step may run that many seconds.
+read_document() { # <name> <steps, as YAML under runs.steps> [time limit of a step in seconds]
+  local dir="$WORK/reader-$1" code=0
+  mkdir -p "$dir/ws" "$dir/tmp" "$dir/home"
+  {
+    printf 'name: reader check\ninputs: {}\nruns:\n  using: composite\n  steps:\n'
+    printf '%s\n' "$2"
+  } > "$dir/action.yml"
+  jq -n --arg ws "$dir/ws" --arg tmp "$dir/tmp" --arg home "$dir/home" \
+    '{workspace: $ws, temp: $tmp, home: $home, path: ["/usr/bin", "/bin"]}' > "$dir/scenario.json"
+  if [[ -n "${3:-}" ]]; then
+    ruby -r "$SIM" -e '
+      CompositeActionSim.send(:remove_const, :STEP_TIMEOUT_SECONDS)
+      CompositeActionSim.const_set(:STEP_TIMEOUT_SECONDS, Integer(ARGV.shift))
+      begin
+        CompositeActionSim.run(*ARGV)
+      rescue Unmodelled => error
+        warn error.message
+        exit 2
+      end' "$3" "$dir/action.yml" "$dir/scenario.json" "$dir/out" > "$dir/sim.log" 2>&1 || code=$?
+  else
+    ruby "$SIM" "$dir/action.yml" "$dir/scenario.json" "$dir/out" > "$dir/sim.log" 2>&1 || code=$?
+  fi
+  echo "$code"
+}
+
+check "reader: a document it can read is read to the end (control)" test "$(read_document plain '    - shell: bash
+      run: echo ok')" = "0"
+# A runner fills in ${{ }} inside a script before it runs it. The reader does not, so it must not run that script.
+# shellcheck disable=SC2016 # The expression is text of the document.
+check "reader: an expression inside run: stops the reader" test "$(read_document expression-in-run '    - shell: bash
+      run: echo "${{ github.sha }}"')" = "2"
+check "reader: env: on a uses: step, which the reader would drop, stops it" test "$(read_document env-on-uses '    - uses: actions/checkout@v6
+      env:
+        A: b')" = "2"
+
+# A step that runs past its time limit is stopped together with what it started. A process left running would
+# write into the workspace of a journey that was already reported as not runnable.
+reader_stops_a_step_with_what_it_started() {
+  local code child gone=no
+  # shellcheck disable=SC2016 # The script is text of the document.
+  code="$(read_document time-limit '    - shell: bash
+      run: |
+        sleep 20 &
+        echo $! > "$GITHUB_WORKSPACE/child.pid"
+        wait' 1)"
+  check "reader: a step that runs past its time limit stops the reader" test "$code" = "2"
+  child="$(cat "$WORK/reader-time-limit/ws/child.pid" 2>/dev/null || true)"
+  if [[ ! "$child" =~ ^[0-9]+$ ]]; then
+    fail "reader: the step did not start its child process, so nothing is shown about stopping it"
+    return 0
+  fi
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$child" 2>/dev/null; then
+      gone=yes
+      break
+    fi
+    sleep 0.2
+  done
+  check "reader: and the process the step started is stopped with it" test "$gone" = "yes"
+  kill -KILL "$child" 2>/dev/null || true
+}
+reader_stops_a_step_with_what_it_started
 
 # ---------------------------------------------------------------------------------------------------------------
 # 1. The sandbox command fails
@@ -575,14 +706,179 @@ journey_sandbox_failure_with_unverifiable_bundle() {
   expect_action failure
 }
 
-# One gate decides. A lint call that names no threshold would gate on the CLI default, whatever `fail_on` says.
+# One gate decides, and it is `fail_on`. The sandbox bundle has an error-level finding: at `none` the job passes,
+# at `error` the review step fails on its gate. A lint call that names no threshold gates on the CLI default,
+# which is `error`, whatever `fail_on` says.
 journey_one_gate_decides() {
-  new_journey one-gate-decides
-  simulate "$WORK/cli-default-gate" '{"sandbox-command": "true", "fail_on": "none"}' "$PULL_REQUEST" || return 0
+  new_journey one-gate-decides-at-none
+  simulate "$WORK/cli-error-finding" '{"sandbox-command": "true", "fail_on": "none"}' "$PULL_REQUEST" || return 0
+  local counts
+  counts="$(lint_counts "$J/ws/$SANDBOX_BUNDLE_IN_WORKSPACE" "$WORK/cli-error-finding" || true)"
+  if [[ ! "$counts" =~ ^[1-9][0-9]*\ [0-9]+$ ]]; then
+    fail "$JOURNEY: this CLI variant reports '$counts' for the sandbox bundle, so no error-level finding is at stake"
+    return 0
+  fi
+  pass "$JOURNEY: this CLI variant reports ${counts% *} error-level finding(s) on the sandbox bundle (control)"
   expect_outcome sandbox-governance success
-  expect_run process
   expect_outcome process success
+  expect_output findings_error "${counts% *}"
   expect_action success
+
+  new_journey one-gate-decides-at-error
+  simulate "$WORK/cli-error-finding" '{"sandbox-command": "true", "fail_on": "error"}' "$PULL_REQUEST" || return 0
+  expect_outcome sandbox-governance success
+  expect_outcome process failure
+  check "$JOURNEY: the review step failed on its gate" test "$(step_field process .outputs.gate_failed)" = "true"
+  expect_output findings_error "${counts% *}"
+  expect_outcome sandbox-verdict success
+  expect_action failure
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# What the run says is true of this run
+# ---------------------------------------------------------------------------------------------------------------
+
+# The sandbox wrote no bundle, and an earlier use of the action left its staged copy in the workspace, where the
+# `bundles` pattern of this run matches it. That copy is not this run's evidence, under any label.
+journey_earlier_workspace_copy_is_not_this_runs() {
+  new_journey sandbox-no-bundle-earlier-workspace-copy
+  put_bundle warning "$J/ws/$SANDBOX_BUNDLE_IN_WORKSPACE"
+  # shellcheck disable=SC2016 # The script is run by the bash it is handed to.
+  check "$JOURNEY: the pattern of this run matches the copy the earlier use left (control)" \
+    bash -c 'cd "$1" && compgen -G ".assay/sandbox-command/*.tar.gz" > /dev/null' _ "$J/ws"
+  simulate "$WORK/cli-no-bundle" \
+    '{"sandbox-command": "true", "fail_on": "error", "bundles": ".assay/sandbox-command/*.tar.gz"}' "$PULL_REQUEST" || return 0
+  expect_run sandbox-governance discover finalize-evidence "Write Job Summary" sandbox-verdict
+  expect_no_run process upload-sarif "Upload reports artifact"
+  check "$JOURNEY: the evidence index is empty: the earlier copy is not reviewed as this run's" test \
+    "$(jq -c '[.bundles, .complete]' "$J/ws/.assay-reports/evidence-index.json" 2>/dev/null)" = "[[],true]"
+  expect_output evidence_state absent
+  expect_output verified false
+  check "$JOURNEY: the job summary says there is no evidence to review" summary_says "### No Evidence To Review"
+  if summary_says "| Verified |"; then
+    fail "$JOURNEY: the job summary counts a verified bundle"
+  else
+    pass "$JOURNEY: the job summary counts no verified bundle"
+  fi
+  expect_outcome sandbox-verdict failure
+  expect_action failure
+
+  # Without a sandbox command in this run, a bundle at that path is one the pattern found. The index does not
+  # call it the evidence of a sandbox command this run never ran.
+  new_journey staged-path-without-a-sandbox-command
+  put_bundle warning "$J/ws/$SANDBOX_BUNDLE_IN_WORKSPACE"
+  simulate "$CLI_DIR" '{"fail_on": "error", "bundles": ".assay/sandbox-command/*.tar.gz"}' "$PULL_REQUEST" || return 0
+  expect_no_run sandbox-governance sandbox-verdict
+  check "$JOURNEY: the evidence index lists the bundle as discovered" test \
+    "$(index_rows)" = "$SANDBOX_BUNDLE_IN_WORKSPACE discovered verified"
+  expect_action success
+}
+
+# The sandbox wrote no bundle and the pattern finds another one. That bundle is reviewed, as a discovered bundle,
+# and the job still fails on the sandbox command. The summary does not say that nothing was reviewed.
+journey_sandbox_writes_no_bundle_beside_another_bundle() {
+  new_journey sandbox-no-bundle-beside-another-bundle
+  put_bundle warning "$J/ws/.assay/evidence/other.tar.gz"
+  simulate "$WORK/cli-no-bundle" '{"sandbox-command": "true", "fail_on": "error", "bundles": ".assay/evidence/*.tar.gz"}' \
+    "$PULL_REQUEST" || return 0
+  expect_review_surfaces
+  check "$JOURNEY: the evidence index holds the other bundle, as discovered" test \
+    "$(index_rows)" = ".assay/evidence/other.tar.gz discovered verified"
+  expect_output evidence_state verified
+  check "$JOURNEY: the job summary says the sandbox command failed" summary_says "**Sandbox command failed:**"
+  if summary_says "reviewed nothing" || summary_says "### No Evidence To Review"; then
+    fail "$JOURNEY: the job summary says nothing was reviewed"
+  else
+    pass "$JOURNEY: the job summary does not say that nothing was reviewed"
+  fi
+  if summary_says "Passed"; then fail "$JOURNEY: the job summary says Passed"; else pass "$JOURNEY: the job summary never says Passed"; fi
+  expect_outcome sandbox-verdict failure
+  check "$JOURNEY: the failing step says the sandbox wrote no evidence bundle" log_says sandbox-verdict "wrote no evidence bundle"
+  expect_action failure
+}
+
+# Every line of the summary that speaks of a review is the one that says nothing was reviewed.
+summary_claims_no_review() {
+  [[ "$(grep -ci 'review' "$J/out/summary.md")" == "$(grep -c 'This run reviewed nothing' "$J/out/summary.md")" ]] \
+    && summary_says "This run reviewed nothing"
+}
+
+# The discover step fails before it says what it found (here on an evidence_mode it does not know). That is not
+# "no bundle": the sandbox did write one. The summary says the discovery did not finish, and nothing else about
+# what was or was not there.
+journey_discovery_that_did_not_finish() {
+  new_journey sandbox-fails-and-discovery-does-not-finish
+  local oracle
+  oracle="$(sandbox_oracle "$CLI_DIR" "exit 3")"
+  check "$JOURNEY: the CLI writes the bundle for the failing command (control)" test "${oracle#* }" = "yes"
+  simulate "$CLI_DIR" '{"sandbox-command": "exit 3", "fail_on": "error", "evidence_mode": "typo"}' "$PULL_REQUEST" || return 0
+  expect_outcome discover failure
+  check "$JOURNEY: the discover step did not say whether it found a bundle (control)" test \
+    "$(step_field discover '.outputs.found')" = "null"
+  expect_no_run process "Upload reports artifact"
+  check "$JOURNEY: no evidence state is made up for a discovery that did not finish" test \
+    "$(jq -r '.outputs.evidence_state' "$R")" = ""
+  check "$JOURNEY: the job summary says the sandbox command failed" summary_says "**Sandbox command failed:**"
+  check "$JOURNEY: the job summary says the discovery did not finish" summary_says "### Evidence Discovery Did Not Finish"
+  if summary_says "no evidence bundle" || summary_says "### No Evidence To Review" || summary_says "To generate evidence bundles"; then
+    fail "$JOURNEY: the job summary says no bundle was there, which nothing established"
+  else
+    pass "$JOURNEY: the job summary does not say that no bundle was there"
+  fi
+  check "$JOURNEY: the only thing the job summary says about a review is that there was none" summary_claims_no_review
+  if summary_says "Passed"; then fail "$JOURNEY: the job summary says Passed"; else pass "$JOURNEY: the job summary never says Passed"; fi
+  expect_run sandbox-verdict
+  expect_outcome sandbox-verdict failure
+  expect_action failure
+
+  # The same without a sandbox command: not the hint for a repository that has no evidence yet.
+  new_journey discovery-does-not-finish
+  put_bundle warning "$J/ws/.assay/evidence/w.tar.gz"
+  simulate "$CLI_DIR" '{"fail_on": "error", "evidence_mode": "typo"}' "$PULL_REQUEST" || return 0
+  expect_outcome discover failure
+  check "$JOURNEY: the job summary says the discovery did not finish" summary_says "### Evidence Discovery Did Not Finish"
+  if summary_says "### No Evidence Bundles Found" || summary_says "To generate evidence bundles"; then
+    fail "$JOURNEY: the job summary reads as a repository that has not set up evidence yet"
+  else
+    pass "$JOURNEY: the job summary does not read as a repository without evidence"
+  fi
+  expect_action failure
+
+  # Control: a discovery that finished and found nothing still gets that hint.
+  new_journey discovery-finds-nothing
+  simulate "$CLI_DIR" '{"fail_on": "error"}' "$PULL_REQUEST" || return 0
+  expect_outcome discover success
+  check "$JOURNEY: the job summary gives the setup hint" summary_says "### No Evidence Bundles Found"
+  if summary_says "Did Not Finish"; then
+    fail "$JOURNEY: the job summary says the discovery did not finish"
+  else
+    pass "$JOURNEY: the job summary does not say the discovery did not finish"
+  fi
+  expect_action success
+}
+
+# The upload to code scanning fails (no security-events permission, code scanning switched off). The reports
+# artifact is then the only place the reports are, so it is still uploaded: after a failed sandbox command, and
+# without one.
+journey_reports_artifact_after_a_failed_upload() {
+  local upload_fails='{"upload-sarif": {"outcome": "failure"}}'
+  new_journey sandbox-fails-and-sarif-upload-fails
+  simulate "$CLI_DIR" '{"sandbox-command": "exit 3", "fail_on": "error"}' "$PULL_REQUEST" "$upload_fails" || return 0
+  expect_outcome upload-sarif failure
+  expect_run "Upload reports artifact"
+  check "$JOURNEY: the reports artifact holds the SARIF report and the evidence index" test \
+    "$(step_field "Upload reports artifact" '[.files[]? | select(. == "lint.sarif" or . == "evidence-index.json")] | length')" = "2"
+  expect_run sandbox-verdict
+  expect_outcome sandbox-verdict failure
+  expect_action failure
+
+  new_journey sarif-upload-fails
+  put_bundle warning "$J/ws/.assay/evidence/w.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "error"}' <<<"$REVIEW")" "$PULL_REQUEST" "$upload_fails" || return 0
+  expect_outcome process success
+  expect_outcome upload-sarif failure
+  expect_run "Upload reports artifact"
+  expect_action failure
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -602,7 +898,8 @@ journey_gate_failure_posts_comment() {
     return 0
   fi
   pass "$JOURNEY: the CLI reports ${counts#* } warning(s) and no error on the bundle (control)"
-  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$PULL_REQUEST" || return 0
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" \
+    "$(jq -c '. + {run_id: "4242", run_attempt: "3"}' <<<"$PULL_REQUEST")" || return 0
 
   expect_outcome process failure
   check "$JOURNEY: the review step failed on its gate" test "$(step_field process .outputs.gate_failed)" = "true"
@@ -613,9 +910,88 @@ journey_gate_failure_posts_comment() {
   check "$JOURNEY: the comment carries the marker the next run finds it by" grep -Fq "<!-- assay-report -->" <<<"$body"
   check "$JOURNEY: the comment carries the CLI's warning count" grep -Fq "| Warnings | ${counts#* } |" <<<"$body"
   check "$JOURNEY: the comment carries the CLI's error count" grep -Fq "| Errors | ${counts% *} |" <<<"$body"
+  check "$JOURNEY: the comment says the job failed on fail_on: warn" grep -Fq 'fail_on: warn' <<<"$body"
+  # A rerun keeps the run id. The link names the attempt, so the comment shows which attempt wrote it.
+  check "$JOURNEY: the comment links the attempt of the run that wrote it" grep -Fq "/actions/runs/4242/attempts/3)" <<<"$body"
   # The surfaces that already followed a failed gate still do.
   expect_run upload-sarif "Upload reports artifact"
   check "$JOURNEY: the job summary says Failed" summary_says "**Status:** Failed"
+}
+
+# A finding at info level fails the job at fail_on: info, with no error and no warning to count. The pull request
+# still gets its comment, and the comment says what the job failed on.
+journey_gate_failure_at_info_posts_comment() {
+  local cli_dir=$CLI_DIR kind=info counts infos
+  # No fixture of a released CLI has an info finding without a warning beside it: see the variants above.
+  if [[ "$CLI_KIND" == "released" ]]; then
+    cli_dir="$WORK/cli-info-finding"
+    kind=clean
+  fi
+  new_journey gate-failure-at-info-posts-comment
+  put_bundle "$kind" "$J/ws/.assay/evidence/i.tar.gz"
+  counts="$(lint_counts "$J/ws/.assay/evidence/i.tar.gz" "$cli_dir" || true)"
+  infos="$(lint_infos "$J/ws/.assay/evidence/i.tar.gz" "$cli_dir" || true)"
+  if [[ "$counts" != "0 0" || ! "$infos" =~ ^[1-9][0-9]*$ ]]; then
+    fail "$JOURNEY: the bundle gives '$counts' and '$infos' info finding(s) with this CLI, so nothing below discriminates"
+    return 0
+  fi
+  pass "$JOURNEY: the CLI reports $infos info finding(s), no warning and no error on the bundle (control)"
+  simulate "$cli_dir" "$(jq -c '. + {fail_on: "info"}' <<<"$REVIEW")" "$PULL_REQUEST" || return 0
+  expect_outcome process failure
+  check "$JOURNEY: the review step failed on its gate" test "$(step_field process .outputs.gate_failed)" = "true"
+  expect_output findings_error 0
+  expect_output findings_warn 0
+  expect_action failure
+  expect_run find-comment "Post or update PR comment"
+  local body
+  body="$(step_field "Post or update PR comment" .with.body)"
+  check "$JOURNEY: the comment says the job failed on fail_on: info" grep -Fq 'fail_on: info' <<<"$body"
+  check "$JOURNEY: the comment carries the CLI's count of info findings" grep -Fq "info: $infos" <<<"$body"
+
+  # Control: the same bundle below the gate. The job passes, and a pull request without a comment gets none.
+  new_journey no-comment-for-info-below-the-gate
+  put_bundle "$kind" "$J/ws/.assay/evidence/i.tar.gz"
+  simulate "$cli_dir" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$PULL_REQUEST" || return 0
+  expect_action success
+  expect_run find-comment
+  expect_no_run "Post or update PR comment"
+}
+
+# A comment an earlier run left is brought up to date, also by a run that has nothing to report. Without that, a
+# pull request that recovered keeps saying that its sandbox command failed.
+journey_existing_comment_is_updated() {
+  local existing='{"find-comment": {"outputs": {"comment-id": "999"}}}' body
+  new_journey comment-is-updated-after-recovery
+  simulate "$WORK/cli-clean-bundle" '{"sandbox-command": "true", "fail_on": "error"}' "$PULL_REQUEST" "$existing" || return 0
+  expect_output findings_error 0
+  expect_output findings_warn 0
+  expect_action success
+  expect_run find-comment "Post or update PR comment"
+  check "$JOURNEY: the step updates the comment the earlier run left" test \
+    "$(step_field "Post or update PR comment" '.with["comment-id"]')" = "999"
+  body="$(step_field "Post or update PR comment" .with.body)"
+  check "$JOURNEY: the comment carries this run's counts" grep -Fq "| Warnings | 0 |" <<<"$body"
+  if grep -Fq "Sandbox command failed" <<<"$body" || grep -Fq "Gate failed" <<<"$body"; then
+    fail "$JOURNEY: the comment of a run that passed reports a failure"
+  else
+    pass "$JOURNEY: the comment of a run that passed reports no failure"
+  fi
+
+  # The same for a review without a sandbox command, after findings that are gone.
+  new_journey comment-is-updated-when-findings-are-gone
+  put_bundle clean "$J/ws/.assay/evidence/c.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$PULL_REQUEST" "$existing" || return 0
+  expect_action success
+  expect_run "Post or update PR comment"
+  check "$JOURNEY: the step updates the comment the earlier run left" test \
+    "$(step_field "Post or update PR comment" '.with["comment-id"]')" = "999"
+
+  # Where an earlier comment is not touched: a review that did not complete has no counts to put in it.
+  new_journey comment-is-not-updated-when-review-did-not-complete
+  put_bundle unverifiable "$J/ws/.assay/evidence/u.tar.gz"
+  simulate "$CLI_DIR" "$(jq -c '. + {fail_on: "warn"}' <<<"$REVIEW")" "$PULL_REQUEST" "$existing" || return 0
+  expect_outcome process failure
+  expect_no_run find-comment "Post or update PR comment"
 }
 
 # Where the comment does not belong.
@@ -671,7 +1047,13 @@ JOURNEYS=(
   journey_sandbox_failure_with_unverifiable_bundle
   journey_sandbox_failure_writes_no_baseline
   journey_one_gate_decides
+  journey_earlier_workspace_copy_is_not_this_runs
+  journey_sandbox_writes_no_bundle_beside_another_bundle
+  journey_discovery_that_did_not_finish
+  journey_reports_artifact_after_a_failed_upload
   journey_gate_failure_posts_comment
+  journey_gate_failure_at_info_posts_comment
+  journey_existing_comment_is_updated
   journey_comment_controls
 )
 

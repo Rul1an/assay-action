@@ -389,11 +389,16 @@ jobs:
           # The step failed, and on the lint gate: a warning was counted at fail_on warn.
           test "$OUTCOME" = "failure"
           test "$FINDINGS_WARN" -ge 1
-          BODIES="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-            --jq '.[] | select(.user.login == "github-actions[bot]") | select(.body | contains("<!-- assay-report -->")) | .body')"
-          # The comment links to the run that wrote it, so one an earlier run left does not satisfy this.
-          grep -Fq "/actions/runs/$GITHUB_RUN_ID)" <<<"$BODIES"
-          grep -Fq "| Warnings | $FINDINGS_WARN |" <<<"$BODIES"
+          # One comment has to carry all of it: the marker, this run's warning count, and the link
+          # to this attempt of this run. A rerun keeps the run id, so a link without the attempt
+          # would be satisfied by the comment an earlier attempt wrote.
+          LINK="/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT)"
+          MATCHES="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]") | .body | @json' \
+            | jq -s --arg link "$LINK" --arg count "| Warnings | $FINDINGS_WARN |" \
+              '[.[] | select(contains("<!-- assay-report -->") and contains($link) and contains($count))] | length')"
+          echo "comments with the marker, the link to this attempt and the warning count: $MATCHES"
+          test "$MATCHES" = "1"
 
   required-zero-pr:
     if: github.event_name == 'pull_request'
