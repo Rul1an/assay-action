@@ -83,18 +83,28 @@ outside the sandbox policy is allowed and logged, not blocked. The sandbox
 command can still fail the job: when it exits non-zero, or when
 `assay sandbox --dry-run` exits 4 (the CLI documents that exit for a logged
 unauthorized action). The bundle the sandbox wrote is reviewed first, like any
-other bundle: verified, linted against `fail_on`, uploaded as SARIF and kept in
-the reports artifact. The job then fails in the `Sandbox verdict` step, which
-names the exit code, and the job summary says that the sandbox command failed.
-`fail_on` is the only lint gate on the sandbox bundle.
+other bundle: verified and linted against `fail_on`. Its findings are uploaded
+to code scanning as SARIF, and its lint reports and its row in the evidence
+index go into the reports artifact. The artifact holds those reports, not the
+bundle: the bundle stays in the job's workspace, at
+`.assay/sandbox-command/evidence.tar.gz`. The job then fails in the
+`Sandbox verdict` step, which names the exit code, and the job summary says
+that the sandbox command failed. `fail_on` is the only lint gate on the
+sandbox bundle.
 
-If the sandbox wrote no bundle, there is nothing to review. The job fails
-whatever the sandbox exited with, and the job summary says that the run
-reviewed nothing. That is not a clean result.
+If the sandbox wrote no bundle, there is no sandbox evidence to review, and
+the job fails whatever the sandbox exited with. Any other bundle the action
+finds is still reviewed, as a discovered bundle. When it finds none, the job
+summary says that the run reviewed nothing, which is not a clean result.
+Before the sandbox runs, the action removes the copy of the sandbox bundle
+that an earlier use left in the workspace, so a sandbox that wrote nothing
+does not have an earlier bundle reviewed in its place.
 
-One red run has no SARIF upload and no reports artifact: a bundle that fails
-verification stops the review, and the job summary counts the bundles that
-failed.
+A run that stops before its review completes has no SARIF upload and no
+reports artifact. A bundle that fails verification stops the review, and the
+job summary counts the bundles that failed. A discover step that fails before
+it says what it found (an unrecognized `evidence_mode`, for one) stops the run
+before the review, and the job summary says that the discovery did not finish.
 
 In v3.5.0 and earlier, a failed sandbox command failed the job before the
 review, so that run had a job summary but no SARIF upload and no reports
@@ -192,7 +202,7 @@ makes the observed evidence boundary reviewable.
 The reports artifact is intentionally named and visible. If a reviewer asks
 "what did this run check?", download `assay-reports-${{ github.run_id }}`.
 When bundles are found, the action uploads the reports artifact even when the
-final Assay threshold fails.
+final Assay threshold fails, and when an upload to code scanning fails.
 
 ## Why Use The Action?
 
@@ -270,7 +280,7 @@ for usage, guardrails, and the feedback path.
 | `baseline_key` | empty | Baseline cache lookup key. Empty skips the baseline restore |
 | `baseline_dir` | empty | Path to baseline bundles for diff. Declared, but no step reads it in this version |
 | `write_baseline` | `false` | Save baseline on `main` after a successful run |
-| `comment_diff` | `true` | Post or update a PR comment when error or warning findings exist, also when `fail_on` fails the job, and when the sandbox command failed and left a bundle. A review that stopped before it counted findings (a bundle that does not verify) posts no comment, and neither does a run without any bundle. In v3.5.0 and earlier, a run that failed on `fail_on` posted no comment |
+| `comment_diff` | `true` | Keep one PR comment with the counts of the latest completed review. The comment is created when a run has something to report: an error or warning finding, a failed `fail_on` gate (also at `info`; the comment names the gate), or a failed sandbox command that left a bundle. Once the pull request has the comment, a later run that completes its review updates it, also a run with nothing to report, so it does not keep showing an older run's result. Every job that uses the action shares that comment: a job with nothing to report leaves it alone when another job of the same run attempt has already written it. A review that stopped before it counted findings (a bundle that does not verify) creates and updates nothing, and neither does a run without any bundle. In v3.5.0 and earlier, a run that failed on `fail_on` posted no comment, and a run without error or warning findings left an existing comment as it was |
 | `version` | `latest` | Assay CLI version to install |
 | `pack` | empty | Compliance pack(s) to apply, comma-separated: `eu-ai-act-baseline`, `soc2-baseline`, or a path such as `./custom.yaml` |
 | `attest` | `false` | Generate a SLSA-aligned artifact attestation for the evidence bundles. Needs `attestations: write` and `id-token: write`; runs only on a push to the default branch |
@@ -302,7 +312,9 @@ categories do not close on their own; delete the old analyses, or dismiss the al
 The lint analysis is uploaded also when `fail_on` fails the job, and the pack step, the pack
 analysis and the reports artifact follow such a job too. A job that fails on its sandbox command
 uploads them as well: that failure is applied after the review. A job that fails before the review
-completed (a bundle that does not verify) uploads nothing. If you remove `pack` later, the
+completed (a bundle that does not verify) uploads nothing. When an upload to code scanning itself
+fails, the job fails and the reports artifact is still uploaded; in v3.5.0 and earlier the artifact
+was then skipped, unless the job had also failed on `fail_on` or in the pack step. If you remove `pack` later, the
 pack analysis is no longer uploaded and its open alerts stay open; delete that analysis, or dismiss
 the alerts.
 
@@ -362,7 +374,7 @@ publish a truncated index as complete.
 permissions:
   contents: read
   security-events: write  # SARIF upload
-  pull-requests: write    # Optional PR comment when findings exist
+  pull-requests: write    # Optional PR comment (see comment_diff)
 ```
 
 If you disable SARIF and PR comments, `contents: read` is enough.
@@ -438,8 +450,10 @@ only fail with `fail_on: info`.
 
 **Will this spam PRs?**
 
-No. PR comments are only posted when findings exist. The job summary is always
-available on the run.
+No. The action looks for its own earlier comment and updates that one instead
+of adding another. It creates the comment when a run has something to report:
+an error or warning finding, a failed `fail_on` gate, or a failed sandbox
+command that left a bundle. The job summary is always available on the run.
 
 **Is this an eval runner?**
 
