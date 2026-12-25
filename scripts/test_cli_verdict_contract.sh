@@ -725,6 +725,29 @@ else
   fail "order: the pack step (position $pack_at) runs after the reports artifact upload (position $artifact_at)"
 fi
 
+# Leg 5: the example finding in the README is one that the CLI prints. The README says that the review of a
+# `sandbox-command` run gives it, so the bundle here comes from the command that the action runs.
+example=$(awk '/^## /{inside = ($0 == "## Example Finding")} inside && /^```/{fence = !fence; next} inside && fence' \
+  "$REPO_ROOT/README.md")
+mkdir -p "$WORK/example"
+(cd "$WORK/example" && env -i HOME="$WORK/example" PATH="$ASSAY_BIN_DIR:/usr/bin:/bin" "$ASSAY_BIN_DIR/assay" sandbox \
+  --profile profile.yaml --bundle bundle.tar.gz --dry-run -- bash -lc true) > "$WORK/example/sandbox.log" 2>&1 \
+  || fail "example: assay sandbox failed on a command that succeeds"
+"$ASSAY_BIN_DIR/assay" evidence lint "$WORK/example/bundle.tar.gz" > "$WORK/example/lint.txt" 2>&1 \
+  || fail "example: the lint of the sandbox bundle failed at the default threshold"
+if [[ -n "$example" && "$(wc -l <<< "$example")" -eq 1 ]] && grep -Fxq -- "$example" "$WORK/example/lint.txt"; then
+  pass "example: the finding in the README is one that the CLI prints for a sandbox bundle"
+else
+  fail "example: the README shows '$example'; the CLI prints: $(grep '^\[' "$WORK/example/lint.txt" || true)"
+fi
+explain=$(grep -Eo 'assay evidence lint --explain [^` ]+' "$REPO_ROOT/README.md" | awk '{print $NF}' || true)
+if [[ -n "$explain" && "$example" == *" $explain "* ]] \
+  && "$ASSAY_BIN_DIR/assay" evidence lint --explain "$explain" > "$WORK/example/explain.txt" 2>&1; then
+  pass "example: the CLI explains the rule with the command that the README gives"
+else
+  fail "example: the README does not give an --explain command that works for its example ('$explain')"
+fi
+
 if [[ "$failed" -gt 0 ]]; then
   echo "$failed check(s) failed" >&2
   exit 1
