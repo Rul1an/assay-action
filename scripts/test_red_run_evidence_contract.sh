@@ -5,10 +5,10 @@ set -euo pipefail
 #
 # Two ways a run goes red are covered here, as journeys through the whole action:
 #
-#   1. The sandbox command fails (it exits non-zero, `assay sandbox --dry-run` exits 4, or it writes
-#      no bundle). The bundle, when there is one, is still discovered, verified and linted, SARIF and
-#      the reports artifact are still produced, and the job still ends red with the sandbox failure
-#      as the stated reason. A sandbox that wrote no bundle is never a clean result.
+#   1. The sandbox command fails (it exits non-zero, or the sandbox writes no bundle). The bundle,
+#      when there is one, is still discovered, verified and linted, SARIF and the reports artifact
+#      are still produced, and the job still ends red with the sandbox failure as the stated reason.
+#      A sandbox that wrote no bundle is never a clean result.
 #   2. The review step fails on `fail_on`. The pull request still gets its comment.
 #
 # And what a red run says must be true of that run: a bundle an earlier use of the action left behind is
@@ -188,8 +188,8 @@ cli_variant() { # <name> <bash lines run before the pass-through; $REAL is the C
 }
 # shellcheck disable=SC2016 # The variants are scripts; their variables expand when they run.
 {
-  # Exit 4: what `assay sandbox --dry-run` returns for a logged action outside the sandbox policy. The bundle is
-  # written first, as the CLI does.
+  # Exit 4, which the CLI reserves for "would block". A dry run does not report what the policy would block, so
+  # here it is the command's own exit code. The bundle is written first, as the CLI does.
   cli_variant exit4 'if [ "${1:-}" = "sandbox" ]; then "$REAL" "$@"; exit 4; fi'
   # The CLI's refusal paths: nothing is executed and no artifact is written.
   cli_variant no-bundle 'if [ "${1:-}" = "sandbox" ]; then echo "NOTE: --bundle not written: nothing was executed" >&2; exit 2; fi'
@@ -604,7 +604,8 @@ journey_sandbox_command_passes() {
   fi
 }
 
-# `assay sandbox --dry-run` exits 4 for a logged action outside the sandbox policy. The bundle is reviewed.
+# Exit 4 is a failed command like any other. The bundle is reviewed, and the run does not call it a violation of
+# the sandbox policy: a dry run does not look for one.
 journey_sandbox_exits_4() {
   new_journey sandbox-exits-4
   check "$JOURNEY: this CLI variant exits 4 and writes the bundle (control)" test \
@@ -615,8 +616,40 @@ journey_sandbox_exits_4() {
     "$(index_rows)" = "$SANDBOX_BUNDLE_IN_WORKSPACE sandbox_command verified"
   expect_outcome sandbox-verdict failure
   check "$JOURNEY: the failing step names exit 4" log_says sandbox-verdict "::error title=Sandbox command failed::assay sandbox exited 4."
-  check "$JOURNEY: and says what exit 4 means under --dry-run" log_says sandbox-verdict "--dry-run"
+  if log_says sandbox-verdict "unauthorized action"; then
+    fail "$JOURNEY: the failing step calls exit 4 an unauthorized action"
+  else
+    pass "$JOURNEY: the failing step does not call exit 4 an unauthorized action"
+  fi
   expect_action failure
+}
+
+# What a sandbox bundle holds of the command: "files=<file operations> programs=<names of the programs>".
+sandbox_bundle_holds() { # <bundle>
+  python3 -I - "$1" <<'PY'
+import json, os, sys, tarfile
+
+with tarfile.open(sys.argv[1]) as bundle:
+    events = [json.loads(line) for line in bundle.extractfile("events.ndjson") if line.strip()]
+data = lambda kind: [e["data"] for e in events if e["type"] == kind]
+summary, = data("assay.sandbox.summary")
+effects = [pack["observed_effects"] for pack in data("assay.coding_agent.evidence_pack.v0")]
+files = max(len(data("assay.sandbox.fs")), summary["fs_count"], *(len(e["files_changed"]) for e in effects))
+programs = {os.path.basename(e["argv0"]) for e in data("assay.sandbox.exec")}
+programs |= {os.path.basename(path) for e in effects for path in e["commands_executed"]}
+print(f"files={files} programs={','.join(sorted(programs))}")
+PY
+}
+
+# The README says that the sandbox bundle names the shell the action starts, and nothing that the command did.
+# Measured with a released CLI: the command writes a file and starts a program, and the bundle has neither. A CLI
+# that records more turns this red, and then the texts change with it.
+journey_sandbox_bundle_names_only_the_shell() {
+  new_journey sandbox-bundle-names-only-the-shell
+  simulate "$CLI_DIR" '{"sandbox-command": "date > written-by-the-command"}' "$PULL_REQUEST" || return 0
+  check "$JOURNEY: the command ran a program that wrote a file (control)" test -s "$J/ws/written-by-the-command"
+  check "$JOURNEY: the bundle names bash and no file" test \
+    "$(sandbox_bundle_holds "$J/ws/$SANDBOX_BUNDLE_IN_WORKSPACE")" = "files=0 programs=bash"
 }
 
 # The sandbox wrote no bundle. There is nothing to review, and that is not a clean result.
@@ -1122,6 +1155,8 @@ JOURNEYS=(
   journey_comment_of_the_same_run_is_left_alone
   journey_comment_controls
 )
+# The stand-in's bundle is a list of findings: only a released CLI has something to measure here.
+if [[ "$CLI_KIND" == "released" ]]; then JOURNEYS+=(journey_sandbox_bundle_names_only_the_shell); fi
 
 for journey in "${JOURNEYS[@]}"; do
   "$journey"
@@ -1225,6 +1260,10 @@ fi
   mutation sandbox-step-lints-at-the-default \
     's = step.("sandbox-governance"); s["run"] += %Q{\nassay evidence lint "$BUNDLE"\n}' \
     journey_one_gate_decides "the action ends in success"
+  # Exit 4 is explained as a violation of the policy again, which a dry run does not look for.
+  mutation exit-4-is-called-an-unauthorized-action \
+    's = step.("sandbox-governance"); s["run"] = swap.(s["run"], %q{exited $SANDBOX_EXIT. The sandbox}, %q{exited $SANDBOX_EXIT. It allowed and logged an unauthorized action. The sandbox})' \
+    journey_sandbox_exits_4 "the failing step calls exit 4 an unauthorized action"
   # A missing bundle is no longer a failure.
   mutation missing-bundle-is-not-a-failure \
     's = step.("sandbox-governance"); s["run"] = swap.(s["run"], %q{if [ ! -f "$BUNDLE" ]; then}, "if false; then")' \

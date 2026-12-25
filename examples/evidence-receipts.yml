@@ -19,9 +19,10 @@ jobs:
       - name: Run under sandbox and review evidence
         uses: Rul1an/assay-action@v3
         with:
-          # Run the test command under `assay sandbox` (Landlock, observe + record);
-          # the action lints the resulting evidence bundle. Omit to only verify
-          # pre-existing bundles matched by `bundles`.
+          # Run the test command under `assay sandbox --dry-run`; the action lints
+          # the resulting evidence bundle, which names the shell that ran the
+          # command and not what the command did. Omit to only verify pre-existing
+          # bundles matched by `bundles`.
           sandbox-command: pytest tests/
           bundles: ".assay/evidence/*.tar.gz"
           baseline_key: ${{ github.event.repository.name }}

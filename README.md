@@ -12,13 +12,13 @@ error-level evidence findings.
 
 Use it when a step in your workflow already produces Assay evidence bundles
 ([the review step alone](#already-producing-bundles-just-the-review-step)), or
-when you want a command recorded under `assay sandbox` and that record reviewed
-([from zero](#from-zero-to-evidence-in-ci)).
+when you want to run a command under `assay sandbox` and have the bundle of that
+run reviewed ([from zero](#from-zero-to-evidence-in-ci)).
 
-The action does not capture MCP tool calls. A sandbox bundle records the file
-operations and executed programs the sandbox observed. It does not watch network
-egress or MCP tool calls; an MCP tool decision is in a bundle only when a
-producer wrote it there. To fail a pull request on a denied
+The action does not capture MCP tool calls. A sandbox bundle names the program
+that the sandbox started, and nothing that the program did: no file operation, no
+other program, no network egress and no MCP tool call. An MCP tool decision is in
+a bundle only when a producer wrote it there. To fail a pull request on a denied
 privileged tool call, use the
 [privileged-action PR gate](https://github.com/Rul1an/assay/blob/main/examples/privileged-action-gate/pr-gate.example.yml)
 in the Assay repository. It runs the enforcing proxy and uploads its deny
@@ -75,14 +75,17 @@ Ordering: install -> run -> upload artifacts -> fail. Reviewers always have the
 evidence, even on red.
 
 `true` is a placeholder that does nothing, so this first run shows the review
-surfaces and little else. Replace it with the command you want recorded.
+surfaces and little else. Replace it with your own command.
 `sandbox-command` needs a Linux runner.
 
-The action runs `assay sandbox` with `--dry-run`, not `--enforce`: an action
-outside the sandbox policy is allowed and logged, not blocked. The sandbox
-command can still fail the job: when it exits non-zero, or when
-`assay sandbox --dry-run` exits 4 (the CLI documents that exit for a logged
-unauthorized action). The bundle the sandbox wrote is reviewed first, like any
+The action starts `bash` to run your command, so `bash` is the only program that
+the sandbox bundle names. What your command did is in the evidence only when the
+command writes its own bundles, which the action finds under `.assay/evidence/`.
+
+The action runs `assay sandbox` with `--dry-run`, not `--enforce`. The sandbox
+policy is then not applied: nothing is blocked, and the run does not report what
+the policy would have blocked. The sandbox command can still fail the job, when
+it exits non-zero. The bundle the sandbox wrote is reviewed first, like any
 other bundle: verified and linted against `fail_on`. Its findings are uploaded
 to code scanning as SARIF, and its lint reports and its row in the evidence
 index go into the reports artifact. The artifact holds those reports, not the
@@ -183,9 +186,9 @@ records tool calls as Assay evidence still ends in a bundle, lint findings,
 SARIF, and the same reports artifact. Run that test in a normal workflow step
 before the v3 review step above.
 
-Why it matters: a green test job says the tests passed. The bundle says what the
-run was observed to do. Assay does not claim the model is correct or safe. It
-makes the observed evidence boundary reviewable.
+Why it matters: a green test job says the tests passed. The bundle says what its
+producer recorded about the run. Assay does not claim the model is correct or
+safe. It makes that record reviewable.
 
 ## What You Get
 
@@ -406,8 +409,15 @@ mkdir -p .assay/sandbox .assay/evidence/nested && assay sandbox --dry-run --prof
 ```
 
 That writes a discoverable evidence bundle at `.assay/evidence/nested/sandbox.tar.gz`.
-The bundle attests the sandbox command's observed effects. It does not attest
-that a test suite passed.
+The bundle names the program that the sandbox started, here `true`. It does not
+say what that program did, and it does not attest that a test suite passed.
+
+Sandbox bundles from Assay 4.0.0 to 9.1.0 claim more than that: their
+coding-agent evidence pack can say `observed` for `files` and `commands`,
+although the sandbox recorded no file access and only the program it started. Do
+not read an empty `files_changed` in them as "no file was changed". The Assay
+repository says
+[how to read them](https://github.com/Rul1an/assay/blob/main/docs/guides/coding-agent-governance.md).
 
 For the artifact-first receipt path, see
 [Evidence Receipts in Action](https://github.com/Rul1an/assay/blob/main/docs/notes/EVIDENCE-RECEIPTS-IN-ACTION.md),
@@ -488,8 +498,8 @@ This is the AI Agent Security action. On top of verify, lint, diff, compliance
 packs, BYOS push, artifact attestation, and coverage badges, v3 adds two optional
 inputs:
 
-- `sandbox-command` — run a coding agent under `assay sandbox` (Landlock, observe
-  and record), producing an evidence bundle that the action lints.
+- `sandbox-command` — run a command under `assay sandbox --dry-run`, producing an
+  evidence bundle that the action lints.
 - `attest-key` — sign the bundle's manifest as an in-toto/DSSE attestation via
   `assay evidence attest`, exposed as the `attestation_envelope` output.
 
