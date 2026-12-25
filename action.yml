@@ -159,9 +159,10 @@ inputs:
     default: ''
   sandbox-command:
     description: |
-      Optional. A command to run under `assay sandbox` (Landlock) so the action
-      records the coding agent's observed effects as an evidence bundle and
-      verifies/lints it. Requires a Linux runner. Empty disables the step.
+      Optional. A command to run under `assay sandbox --dry-run`. The action
+      verifies and lints the evidence bundle of that run. The bundle names the
+      shell that runs the command, not what the command did, and the sandbox
+      policy is not applied. Requires a Linux runner. Empty disables the step.
       When the command fails, its bundle is still reviewed and the job fails
       after the review surfaces are written.
     required: false
@@ -461,7 +462,7 @@ runs:
         # is the copy that use staged in the workspace, where a `bundles` pattern can match it.
         rm -f "$BUNDLE"
         WORKSPACE="${GITHUB_WORKSPACE}" bash "$GITHUB_ACTION_PATH/scripts/build_evidence_index.sh" unstage-sandbox
-        echo "Running coding agent under assay sandbox (observe + record)"
+        echo "Running the command under assay sandbox --dry-run"
         # This step records how the sandbox ended and does not fail on it. Failing here would
         # skip the review: the bundle goes through the same discover, verify and lint steps as
         # any other, with the one gate (fail_on), and the "Sandbox verdict" step fails the job
@@ -483,12 +484,7 @@ runs:
           FAILURE="assay sandbox exited $SANDBOX_EXIT and wrote no evidence bundle. There is no sandbox evidence to review."
         elif [ "$SANDBOX_EXIT" -ne 0 ]; then
           RESULT=failed
-          FAILURE="assay sandbox exited $SANDBOX_EXIT."
-          if [ "$SANDBOX_EXIT" -eq 4 ]; then
-            # The step cannot tell the two apart, so it says both.
-            FAILURE="$FAILURE Exit 4 is what assay sandbox --dry-run returns when it allowed and logged an unauthorized action; a command that itself exits 4 looks the same."
-          fi
-          FAILURE="$FAILURE The sandbox wrote an evidence bundle."
+          FAILURE="assay sandbox exited $SANDBOX_EXIT. The sandbox wrote an evidence bundle."
         else
           RESULT=passed
           FAILURE=""
@@ -892,7 +888,7 @@ runs:
             echo "$RECIPE"
             echo "\`\`\`"
             echo ""
-            echo "The bundle attests the sandbox command's observed effects, not that a test suite passed."
+            echo "The bundle names the program that the sandbox started. It does not say what that program did, or that a test suite passed."
             echo "Bundles are written under \`.assay/evidence/\`"
           else
             # Status badge. This step runs on every job, so "Passed" also needs the process step

@@ -674,6 +674,28 @@ module ExecutableEvidenceRemediation
     raise ContractError, errors.join("\n") unless errors.empty?
   end
 
+  # What a sandbox bundle holds: the program the sandbox started, not what that program did, and under
+  # --dry-run no policy is applied and nothing is reported as a violation. This looks for the sentences that
+  # said otherwise. Whether the claim is true of the CLI is measured in test_red_run_evidence_contract.sh.
+  SANDBOX_OVERCLAIMS = {
+    "observed effects" => /observed effects/i,
+    "observe and record" => /observe\s*(?:-and-|\band\b|\+)\s*record/i,
+    "the sandbox observed" => /\b(?:sandbox|it)\s+observe[sd]?\b/i,
+    "records file operations" => /\brecords\s+(?:(?!not\b)[\w']+\s+){0,4}file\s+operations/i,
+    "allowed and logged" => /allowed\s+and\s+logged|logged\s+(?:an\s+)?unauthorized\s+action/i
+  }.freeze
+
+  def validate_sandbox_claims!(surfaces)
+    errors = []
+    surfaces.each do |name, text|
+      errors << "#{name}: missing from the sandbox claims inputs" if text.to_s.strip.empty?
+      SANDBOX_OVERCLAIMS.each do |label, pattern|
+        errors << "#{name}: says a sandbox bundle holds more than it does (#{label})" if text.to_s.match?(pattern)
+      end
+    end
+    raise ContractError, errors.join("\n") unless errors.empty?
+  end
+
   def validate_quickstart_coherence!(readme)
     errors = []
     from_scratch = readme[ /## From Scratch\n.*?(?=\n## )/m ].to_s
@@ -985,6 +1007,45 @@ expect_remediation_invalid(
   mut_use_case_run,
   /assay run|tool-call|public truth|mcp-tool-call/
 )
+
+# The texts that say what a sandbox bundle holds. Each mutation puts one earlier sentence back on one surface.
+sandbox_surfaces = {
+  "README.md" => readme,
+  "action.yml" => action,
+  ExecutableEvidenceRemediation::USE_CASE_DOC => use_case,
+  "examples/evidence-receipts.yml" => (repo / "examples/evidence-receipts.yml").read
+}
+ExecutableEvidenceRemediation.validate_sandbox_claims!(sandbox_surfaces)
+puts "PASS: no public surface says that a sandbox bundle holds what the command did"
+
+{
+  "observed effects" => "The bundle attests the sandbox command's observed effects.",
+  "observe and record" => "Run the test command under `assay sandbox` (Landlock, observe + record);",
+  "the sandbox observed" => "A sandbox bundle records the file\noperations and executed programs the sandbox observed.",
+  "records file operations" => "A `sandbox-command` run records the test command's file operations.",
+  "allowed and logged" => "an action\noutside the sandbox policy is allowed and logged, not blocked."
+}.each do |label, sentence|
+  sandbox_surfaces.each_key do |surface|
+    begin
+      ExecutableEvidenceRemediation.validate_sandbox_claims!(
+        sandbox_surfaces.merge(surface => "#{sandbox_surfaces.fetch(surface)}\n#{sentence}\n")
+      )
+    rescue ContractError => error
+      expected = "#{surface}: says a sandbox bundle holds more than it does (#{label})"
+      raise "sandbox claim #{label}: wrong failure: #{error.message}" unless error.message.include?(expected)
+
+      next
+    end
+    raise "sandbox claim #{label} on #{surface}: mutation stayed green"
+  end
+  puts "PASS: mutation puts back \"#{label}\" on each surface"
+end
+
+# Control: saying what the bundle does not hold is not an overclaim.
+ExecutableEvidenceRemediation.validate_sandbox_claims!(
+  "control" => "The bundle does not record file operations, and the sandbox does not report what the policy would block."
+)
+puts "PASS: control: a sentence that denies the claim stays green"
 
 mut_scratch = readme.sub(
   "## From Scratch\n",
