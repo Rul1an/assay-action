@@ -176,10 +176,17 @@ stay advisory so wording-only changes do not create fake new-finding deltas.
 
 ## Example Finding
 
+The review of a `sandbox-command` run gives this warning, also when the command
+succeeds:
+
 ```text
-ASSAY-E003 filesystem-sensitive
-Agent attempted to read /etc/passwd outside the allowed filesystem scope.
+[warn] cicd-starter@1.0.0:CICD-002 (global) Missing both start (assay.profile.started) and finish (assay.profile.finished) events
 ```
+
+The rule asks for one event at the start of a run and one at the end.
+`assay sandbox` writes neither, so the warning says nothing about your command.
+With the default `fail_on: error` it does not fail the PR. To read what the rule
+checks, run `assay evidence lint --explain cicd-starter@1.0.0:CICD-002`.
 
 Non-MCP runs use the same review shape. An OpenAI function-calling test that
 records tool calls as Assay evidence still ends in a bundle, lint findings,
